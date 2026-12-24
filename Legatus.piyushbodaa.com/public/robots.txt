@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://legatus.piyushbodaa.com/sitemap.xml

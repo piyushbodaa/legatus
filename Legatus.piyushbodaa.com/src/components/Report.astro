@@ -1,0 +1,171 @@
+---
+import Step from './Step.astro';
+
+const rows = [
+  { count: 456, then: 'Away on duty', now: 'Working', group: 'away' },
+  { count: 31, then: 'Sick, wounded or eyes inflamed', now: 'Paused or stopped', group: 'unfit' },
+  { count: 265, then: 'Fit for active service', now: 'Waiting for orders', group: 'fit' },
+];
+const total = rows.reduce((sum, row) => sum + row.count, 0);
+---
+
+<section aria-labelledby="report-title">
+  <Step scene="report">
+    <h2 id="report-title">A status report from the 90s.</h2>
+    <p>
+      The AD 90s. Someone at Vindolanda, a fort on Rome’s northern frontier, wrote down the state of a cohort in ink on a
+      thin sheet of wood. <a href="https://romaninscriptionsofbritain.org/inscriptions/TabVindol154">It survived.</a>
+    </p>
+    <table>
+      <caption class="visually-hidden">
+        The strength of the First Cohort of Tungrians on 18 May, and what each line would mean for your agents
+      </caption>
+      <thead>
+        <tr>
+          <th scope="col"><span class="visually-hidden">Soldiers</span></th>
+          <th scope="col">Then</th>
+          <th scope="col">Your agents</th>
+        </tr>
+      </thead>
+      <tbody>
+        {
+          rows.map((row) => (
+            <tr>
+              <td class="count">{row.count}</td>
+              <th scope="row">
+                <i class={row.group} />
+                {row.then}
+              </th>
+              <td>{row.now}</td>
+            </tr>
+          ))
+        }
+      </tbody>
+      <tfoot>
+        <tr>
+          <td class="count">{total}</td>
+          <th scope="row">On strength</th>
+          <td>Everyone you command</td>
+        </tr>
+      </tfoot>
+    </table>
+    <p>Legatus is being built to show you the same page at any moment, with what it has all cost so far.</p>
+  </Step>
+
+  <div class="labels" aria-hidden="true">
+    {rows.map((row) => <span data-label={row.group}>{row.count} {{ away: 'away', unfit: 'unfit', fit: 'fit for service' }[row.group]}</span>)}
+  </div>
+</section>
+
+<style>
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 1rem;
+    line-height: 1.35;
+    text-align: left;
+  }
+
+  th,
+  td {
+    padding: 0.55rem 0.9rem 0.55rem 0;
+    font-weight: 400;
+    vertical-align: middle;
+  }
+
+  thead th {
+    padding-block: 0 0.35rem;
+    font-weight: 600;
+  }
+
+  tbody tr,
+  tfoot tr {
+    border-top: 1px solid #97a4a2;
+  }
+
+  tfoot tr {
+    border-top: 2px solid var(--ink);
+  }
+
+  .count {
+    width: 5.4rem;
+    padding-right: 1rem;
+    padding-bottom: 0.35rem;
+    font: 400 2.9rem/0.9 var(--display);
+    text-align: right;
+  }
+
+  /* Small shields that match the groups on the field. Hung in the margin so wrapped lines align. */
+  tr > :nth-child(2) {
+    padding-left: 1.2rem;
+  }
+
+  i {
+    float: left;
+    width: 0.62rem;
+    height: 0.95rem;
+    margin: 0.16rem 0 0 -1.2rem;
+    border: 1.5px solid var(--ink);
+    border-radius: 1.5px;
+  }
+
+  .away {
+    border-color: #7f8b89;
+    background: #dcdfd8;
+  }
+
+  .unfit {
+    background: var(--ochre);
+    rotate: 90deg;
+  }
+
+  .fit {
+    background: var(--red);
+  }
+
+  @media (max-width: 480px) {
+    .count {
+      width: 4.3rem;
+      padding-right: 0.7rem;
+      font-size: 2.5rem;
+    }
+  }
+
+  /* Labels pinned to the groups on the field. Placed by stage.ts. */
+  .labels {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.4s;
+  }
+
+  :global(:root:not([data-field='live'])) .labels {
+    display: none;
+  }
+
+  .labels:global(.shown) {
+    opacity: 1;
+    transition-delay: 1.4s;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .labels:global(.shown) {
+      transition: none;
+    }
+  }
+
+  .labels span {
+    position: absolute;
+    left: 0;
+    top: 0;
+    padding: 0.2rem 0.6rem 0.25rem;
+    background: var(--ink);
+    color: var(--bone);
+    font-size: 1rem;
+    font-weight: 500;
+    white-space: nowrap;
+    border-radius: 2px;
+    will-change: transform;
+  }
+</style>

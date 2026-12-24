@@ -1,0 +1,66 @@
+---
+import Wordmark from '../assets/wordmark.svg';
+import { site } from '../site';
+---
+
+<footer>
+  <div class="mark">
+    <Wordmark width={null} height={null} />
+    <p>Made by <a href={site.author.url}>{site.author.name}</a>. <a href={site.repo}>Source on GitHub</a>, MIT licensed.</p>
+  </div>
+  <div class="notes">
+    <p>
+      The three lines and the saying about the triarii are from Livy, book 8, chapter 8. The strength report is <a
+        href="https://romaninscriptionsofbritain.org/inscriptions/TabVindol154">Vindolanda tablet 154</a
+      >, edited by Roman Inscriptions of Britain, CC BY 4.0. Its totals include officers.
+    </p>
+    <p>
+      The headline letters are drawn by a script with one flat brush, held the way Roman sign-painters held theirs. The
+      text is set in Commissioner by Kostas Bartsokas.
+    </p>
+  </div>
+</footer>
+
+<style>
+  footer {
+    position: relative;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr);
+    gap: 2.5rem clamp(3rem, 8vw, 9rem);
+    padding: 3.5rem var(--gutter) 3.5rem;
+    background: var(--ink);
+    color: var(--bone);
+    font-size: 1rem;
+  }
+
+  .mark {
+    display: grid;
+    gap: 1.2rem;
+    align-content: start;
+  }
+
+  .mark :global(svg) {
+    height: 3.4rem;
+    width: auto;
+  }
+
+  .notes {
+    display: grid;
+    gap: 0.9rem;
+    color: #b9c1bd;
+  }
+
+  a:hover {
+    color: #fff;
+  }
+
+  a:focus-visible {
+    outline-color: var(--bone);
+  }
+
+  @media (max-width: 799px) {
+    footer {
+      grid-template-columns: 1fr;
+    }
+  }
+</style>

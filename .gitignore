@@ -1,0 +1,21 @@
+# Installed or built
+node_modules/
+dist/
+.astro/
+.vercel/
+target/
+__pycache__/
+.venv/
+
+# Private: keys, local settings, and the record of your missions
+.env
+.env.*
+!.env.example
+legatus.toml
+data/
+*.db
+*.db-shm
+*.db-wal
+
+.DS_Store
+*.log

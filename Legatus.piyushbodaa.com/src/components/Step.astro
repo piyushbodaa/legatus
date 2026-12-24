@@ -1,0 +1,66 @@
+---
+/** One screen of the story. The legion moves to `scene` when this step reaches the middle of the screen. */
+interface Props {
+  scene: string;
+  id?: string;
+  as?: 'section' | 'div';
+}
+
+const { scene, id, as: Tag = 'div' } = Astro.props;
+---
+
+<Tag class="step" data-scene={scene} id={id}>
+  <div class="panel"><slot /></div>
+</Tag>
+
+<style>
+  .step {
+    position: relative;
+    display: flex;
+    align-items: center;
+    min-height: 100svh;
+    padding: 5rem var(--gutter);
+  }
+
+  .panel {
+    position: relative;
+    z-index: 1;
+    display: grid;
+    gap: 1.3rem;
+    width: min(29rem, 38vw);
+  }
+
+  .panel :global(p) {
+    max-width: 27rem;
+  }
+
+  /* Words below the legion. They carry their own mist, because they scroll over it. */
+  @media (max-width: 699px), (max-aspect-ratio: 1/1) {
+    .step {
+      align-items: flex-end;
+      padding: 58svh 0 0;
+    }
+
+    .panel {
+      width: 100%;
+      padding: 5rem var(--gutter) 5.5rem;
+      background: linear-gradient(transparent, var(--field) 4.5rem, var(--field) calc(100% - 4.5rem), transparent);
+    }
+
+    .panel :global(p) {
+      max-width: 34rem;
+    }
+  }
+
+  /* No legion to look at, so no need to leave room for it. */
+  :global(:root:not([data-field='live'])) .step {
+    min-height: 0;
+    padding: 2.5rem 0;
+  }
+
+  :global(:root:not([data-field='live'])) .panel {
+    width: auto;
+    padding: 0 var(--gutter);
+    background: none;
+  }
+</style>

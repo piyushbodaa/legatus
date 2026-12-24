@@ -1,0 +1,51 @@
+---
+import Wordmark from '../assets/wordmark.svg';
+import { site } from '../site';
+---
+
+<header>
+  <a class="home" href="/"><Wordmark width={null} height={null} /></a>
+  <nav aria-label="Main">
+    <a href="#chain">How it works</a>
+    <a href={site.repo}>GitHub</a>
+  </nav>
+</header>
+
+<style>
+  header {
+    position: absolute;
+    inset: 0 0 auto;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 1.4rem var(--gutter);
+  }
+
+  .home {
+    display: block;
+    color: var(--ink);
+  }
+
+  .home :global(svg) {
+    display: block;
+    height: 2.1rem;
+    width: auto;
+  }
+
+  nav {
+    display: flex;
+    gap: clamp(1.1rem, 2.4vw, 2rem);
+    font-weight: 500;
+  }
+
+  nav a {
+    text-decoration: none;
+  }
+
+  nav a:hover {
+    text-decoration: underline;
+    text-decoration-color: var(--red);
+    text-decoration-thickness: 2px;
+  }
+</style>

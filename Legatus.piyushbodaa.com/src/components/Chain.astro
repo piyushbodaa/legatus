@@ -1,0 +1,67 @@
+---
+import Step from './Step.astro';
+---
+
+<section id="chain" aria-labelledby="chain-title">
+  <Step scene="legion">
+    <h2 id="chain-title">You are the emperor.</h2>
+    <p>
+      In Rome, a legatus led a legion on the emperor’s behalf. The word means “one who is sent”, and <em>delegate</em>
+      comes from the same root.
+    </p>
+    <p>
+      So you give the order, and Legatus is being built to carry it down the ranks the way a legion did.
+    </p>
+  </Step>
+
+  <Step scene="plan">
+    <h3><b>5,120</b> in a legion</h3>
+    <p>
+      Nobody can brief 5,120 people one at a time, and one AI agent can only keep so much in mind. The order has to travel
+      down a chain.
+    </p>
+  </Step>
+
+  <Step scene="cohort">
+    <h3><b>480</b> in a cohort</h3>
+    <p>Your order becomes a plan with a few parts. Parts that don’t depend on each other run at the same time.</p>
+  </Step>
+
+  <Step scene="century">
+    <h3><b>80</b> in a century</h3>
+    <p>
+      The centurion is the one in the sideways crest. He gets the complicated parts, and the ranks get the routine ones.
+      Another agent can check the work and send it back with notes.
+    </p>
+  </Step>
+
+  <Step scene="tent">
+    <h3><b>8</b> in a tent</h3>
+    <p>
+      Eight soldiers shared a tent and a mule. Your agents share a message board. Each one sleeps until someone calls it
+      by name.
+    </p>
+  </Step>
+
+  <Step scene="soldier">
+    <h3><b>1</b> soldier</h3>
+    <p>
+      At the end of the chain is one agent with one job. It can be Claude Code, Codex, Antigravity, Muse Code, Hermes
+      Agent, or a model you call through an API.
+    </p>
+  </Step>
+</section>
+
+<style>
+  h3 {
+    font-size: clamp(2.2rem, 3.6vw, 3.2rem);
+  }
+
+  b {
+    display: block;
+    margin-bottom: 0.1em;
+    font-size: clamp(8rem, 15vw, 14rem);
+    font-weight: 400;
+    line-height: 0.82;
+  }
+</style>

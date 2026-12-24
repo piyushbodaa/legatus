@@ -1,0 +1,49 @@
+---
+import Page from '../layouts/Page.astro';
+import Header from '../components/Header.astro';
+import Hero from '../components/Hero.astro';
+import Chain from '../components/Chain.astro';
+import Lines from '../components/Lines.astro';
+import Report from '../components/Report.astro';
+import Open from '../components/Open.astro';
+import Footer from '../components/Footer.astro';
+import { site } from '../site';
+---
+
+<Page title={`${site.name}. ${site.tagline}`}>
+  <canvas id="field" aria-hidden="true"></canvas>
+  <Header />
+  <main>
+    <Hero />
+    <Chain />
+    <Lines />
+    <Report />
+    <Open />
+  </main>
+  <Footer />
+</Page>
+
+<style is:global>
+  #field {
+    position: fixed;
+    inset: 0;
+    z-index: -1;
+    display: block;
+    width: 100%;
+    height: 100lvh;
+    opacity: 0;
+    transition: opacity 0.6s;
+  }
+
+  #field.ready {
+    opacity: 1;
+  }
+
+  :root:not([data-field='live']) #field {
+    display: none;
+  }
+</style>
+
+<script>
+  import '../stage/stage';
+</script>

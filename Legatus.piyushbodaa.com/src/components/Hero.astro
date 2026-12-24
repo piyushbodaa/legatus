@@ -1,0 +1,294 @@
+---
+import { site } from '../site';
+
+const quick = ['Testudo', 'Wedge', 'Circle', 'Three lines', 'At ease'];
+---
+
+<section class="hero" data-scene="hero">
+  <h1>Command your army of AI agents.</h1>
+
+  <div class="aside">
+    <p>
+      Legatus is an open-source orchestrator for AI agents. You give one order. It splits the work between Claude Code,
+      Codex and the other agents you already use, then brings back one report.
+    </p>
+    <p class="follow">
+      <a class="button" href={site.repo}>Follow on GitHub</a>
+      <span>In development. Nothing to install yet.</span>
+    </p>
+  </div>
+
+  <form class="orders" hidden autocomplete="off">
+    <label for="order">Give the legion an order</label>
+    <div class="line">
+      <input
+        id="order"
+        name="order"
+        type="text"
+        maxlength="28"
+        placeholder="Hello world"
+        enterkeyhint="go"
+        autocapitalize="off"
+        spellcheck="false"
+      />
+      <button type="submit">March</button>
+    </div>
+    <ul>
+      {quick.map((order) => <li><button type="button" data-order={order}>{order}</button></li>)}
+      <li><button type="button" data-order="Form up" class="reset" hidden>Form up</button></li>
+    </ul>
+    <p class="answer" role="status">Or type any word. They will spell it.</p>
+  </form>
+</section>
+
+<style>
+  .hero {
+    position: relative;
+    display: grid;
+    grid-template: auto 1fr auto / minmax(0, 1.62fr) minmax(17rem, 1fr);
+    column-gap: clamp(2rem, 4vw, 4.5rem);
+    min-height: max(100svh, 35rem);
+    padding: 6.2rem var(--gutter) 2rem;
+  }
+
+  h1 {
+    font-size: clamp(5rem, min(10.4vw, 18svh), 11.5rem);
+    line-height: 0.88;
+  }
+
+  /* The words come back once the legion has marched clear of them. */
+  h1,
+  .aside {
+    transition: opacity 0.6s 1.5s, transform 0.6s 1.5s;
+  }
+
+  .aside {
+    display: grid;
+    gap: 1.25rem;
+    align-self: end;
+    max-width: 27rem;
+    padding-bottom: 0.4rem;
+  }
+
+  .follow {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.7rem 1.1rem;
+  }
+
+  .follow span {
+    font-size: 1rem;
+    color: var(--ink-soft);
+  }
+
+  /* While the legion performs, the headline steps aside. */
+  .performing h1,
+  .performing .aside {
+    opacity: 0;
+    transform: translateY(-1rem);
+    pointer-events: none;
+    transition-delay: 0s;
+    transition-duration: 0.4s;
+  }
+
+  .orders {
+    grid-area: 3 / 1 / 4 / -1;
+    justify-self: center;
+    width: min(100%, 44rem);
+    padding: 1rem 1.2rem 0.95rem;
+    background: var(--ink);
+    color: var(--bone);
+    border-radius: 3px;
+  }
+
+  .orders[hidden] {
+    display: none;
+  }
+
+  label {
+    display: block;
+    font-weight: 500;
+  }
+
+  .line {
+    display: flex;
+    gap: 0.8rem;
+    align-items: stretch;
+    margin: 0.45rem 0 0.7rem;
+  }
+
+  input {
+    flex: 1;
+    min-width: 0;
+    padding: 0.32rem 0 0.1rem;
+    border: 0;
+    border-bottom: 2px solid #6f7a76;
+    border-radius: 0;
+    background: none;
+    font: 400 2.9rem/1 var(--display);
+    caret-color: var(--red);
+  }
+
+  input::placeholder {
+    color: #7b8683;
+    opacity: 1;
+  }
+
+  input:focus {
+    outline: none;
+    border-color: var(--bone);
+  }
+
+  .line button {
+    padding: 0.3rem 1.3rem 0.1rem;
+    border: 0;
+    border-radius: 2px;
+    background: var(--red);
+    color: #fff;
+    font: 400 2.1rem/1 var(--display);
+  }
+
+  .line button:hover {
+    background: #cf3015;
+  }
+
+  ul {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.1rem 1.25rem;
+  }
+
+  li button {
+    padding: 0.2rem 0;
+    border: 0;
+    background: none;
+    text-decoration: underline;
+    text-decoration-color: #6f7a76;
+    text-decoration-thickness: 2px;
+    text-underline-offset: 0.25em;
+  }
+
+  @media (hover: hover) {
+    li button:hover {
+      text-decoration-color: var(--red);
+    }
+  }
+
+  .orders :focus-visible {
+    outline-color: var(--bone);
+  }
+
+  .answer {
+    margin-top: 0.3rem;
+    font-size: 1rem;
+    color: #b9c1bd;
+  }
+
+  /* Headline, legion and orders fill the first screen. The introduction follows. */
+  @media (max-width: 699px), (max-aspect-ratio: 1/1) {
+    .hero {
+      grid-template: auto 1fr auto auto / 100%;
+      min-height: 0;
+      padding: 5.2rem 0 0;
+    }
+
+    /* Holds the first three rows open to the height of the screen. */
+    .hero::before {
+      content: '';
+      grid-area: 1 / 1 / 4 / 2;
+      min-height: calc(100svh - 5.2rem);
+    }
+
+    h1 {
+      grid-area: 1 / 1;
+    }
+
+    h1 {
+      padding: 0 var(--gutter);
+      font-size: clamp(4.2rem, min(22.5vw, 26svh), 10rem);
+    }
+
+    .orders {
+      grid-area: 3 / 1;
+      width: min(100% - 1.5rem, 44rem);
+      margin: 9rem 0 0.8rem;
+      padding: 0.8rem 1rem 0.75rem;
+    }
+
+    .aside {
+      grid-area: 4 / 1;
+      align-self: start;
+      max-width: none;
+      margin-top: -3rem;
+      padding: 6rem var(--gutter) 5rem;
+      background: linear-gradient(transparent, var(--field) 4rem, var(--field) calc(100% - 4rem), transparent);
+    }
+
+    .aside p {
+      max-width: 34rem;
+    }
+
+    .performing .aside {
+      opacity: 1;
+      transform: none;
+      pointer-events: auto;
+    }
+
+    .orders {
+      position: relative;
+      z-index: 1;
+    }
+  }
+
+  @media (max-width: 480px) {
+    input {
+      font-size: 2.4rem;
+    }
+
+    .line {
+      margin: 0.2rem 0 0.4rem;
+    }
+
+    .line button {
+      font-size: 1.8rem;
+    }
+
+    ul {
+      column-gap: 1rem;
+    }
+  }
+
+  /* Too short to keep the legion clear of the words, so give them some mist. */
+  @media (max-height: 520px) {
+    h1,
+    .aside {
+      background: var(--field);
+      box-shadow: 0 0 1.5rem 1.5rem var(--field);
+    }
+  }
+
+  /* A picture of the legion, for browsers that cannot draw it. */
+  :global(:root:not([data-field='live'])) .hero {
+    grid-template-rows: auto 1rem auto auto;
+    min-height: 0;
+    padding-bottom: max(25rem, 42vw);
+    background: url('../assets/field.webp') center bottom / max(100%, 60rem) auto no-repeat;
+  }
+
+  :global(:root:not([data-field='live'])) .hero::before {
+    display: none;
+  }
+
+  :global(:root:not([data-field='live'])) .aside {
+    margin: 0;
+    background: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    h1,
+    .aside {
+      transition: none;
+    }
+  }
+</style>

@@ -1,0 +1,93 @@
+---
+import { site } from '../site';
+---
+
+<section class="open" data-scene="name" aria-labelledby="open-title">
+  <div class="sheet">
+    <div>
+      <h2 id="open-title">Built in the open.</h2>
+      <p>
+        Legatus is open source under the MIT license. Read it, run it, change it, and use it in your own work.
+      </p>
+      <p><a class="button" href={site.repo}>Follow on GitHub</a></p>
+    </div>
+    <dl>
+      <div>
+        <dt>Done</dt>
+        <dd>This website, its lettering, and the legion on it.</dd>
+      </div>
+      <div>
+        <dt>Now</dt>
+        <dd>The orchestrator, written in Rust.</dd>
+      </div>
+      <div>
+        <dt>Next</dt>
+        <dd>A first release you can install. Watch the repository to hear about it.</dd>
+      </div>
+    </dl>
+  </div>
+</section>
+
+<style>
+  .open {
+    padding-top: 74svh;
+  }
+
+  .sheet {
+    position: relative;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr);
+    gap: 3rem clamp(3rem, 8vw, 9rem);
+    padding: 7rem var(--gutter) 7rem;
+    background: linear-gradient(transparent, var(--field) 5rem);
+  }
+
+  .sheet > div {
+    display: grid;
+    gap: 1.4rem;
+    align-content: start;
+  }
+
+  p {
+    max-width: 27rem;
+  }
+
+  dl {
+    align-self: end;
+  }
+
+  dl div {
+    display: grid;
+    grid-template-columns: 7.5rem 1fr;
+    align-items: baseline;
+    padding: 1rem 0;
+    border-top: 1px solid #97a4a2;
+  }
+
+  dt {
+    font: 400 2.5rem/0.9 var(--display);
+  }
+
+  dd {
+    margin: 0;
+  }
+
+  @media (max-width: 799px) {
+    .open {
+      padding-top: 62svh;
+    }
+
+    .sheet {
+      grid-template-columns: 1fr;
+      padding-bottom: 5rem;
+    }
+
+    dl div {
+      grid-template-columns: 5.6rem 1fr;
+    }
+  }
+
+  :global(:root:not([data-field='live'])) .open {
+    padding-top: 0;
+  }
+</style>

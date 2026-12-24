@@ -1,0 +1,77 @@
+---
+import Step from './Step.astro';
+---
+
+<section aria-labelledby="lines-title">
+  <Step scene="lines">
+    <h2 id="lines-title">When one fails,<br /> the next steps in.</h2>
+    <p>
+      Early legions fought in three lines. When the first was worn down, it fell back through the gaps and the line behind
+      took over.
+    </p>
+    <p>Agents fail too. They crash, stall, and hit their limits. Legatus is being built to answer the way a legion did.</p>
+  </Step>
+
+  <Step scene="hastati">
+    <h3>Hastati</h3>
+    <p class="who"><i class="bone"></i>First line. The young ones.</p>
+    <p>One agent takes the job. If it hits a passing problem, it tries again.</p>
+  </Step>
+
+  <Step scene="principes">
+    <h3>Principes</h3>
+    <p class="who"><i class="red"></i>Second line. Men in their prime.</p>
+    <p>If that doesn’t work, the next agent on your list steps up through the gaps and takes over.</p>
+  </Step>
+
+  <Step scene="triarii">
+    <h3>Triarii</h3>
+    <p class="who"><i class="ink"></i>Third line. The veterans.</p>
+    <p>
+      They knelt at the back until they were needed. Legatus keeps going down your list the same way, so one failure
+      doesn’t end the job.
+    </p>
+    <p>“It has come to the triarii” is what Romans said when things were serious.</p>
+  </Step>
+</section>
+
+<style>
+  /* The second line is a long one. This keeps it inside its column, clear of the soldiers. */
+  @media (min-width: 700px) and (min-aspect-ratio: 1/1) {
+    h2 {
+      font-size: min(7.2vw, 5.7rem);
+    }
+  }
+
+  h3 {
+    font-size: clamp(4.6rem, 9.4vw, 8.6rem);
+  }
+
+  .who {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    font-weight: 600;
+  }
+
+  /* A small shield in the colour that line carries on the field. */
+  i {
+    flex: none;
+    width: 0.8rem;
+    height: 1.25rem;
+    border: 2px solid var(--ink);
+    border-radius: 2px;
+  }
+
+  .bone {
+    background: var(--bone);
+  }
+
+  .red {
+    background: var(--red);
+  }
+
+  .ink {
+    background: var(--ink);
+  }
+</style>
