@@ -1,0 +1,928 @@
+use crate::config::LegatusConfig;
+use crate::error::{LegatusError, Result};
+use crate::events::EventBus;
+use crate::models::{
+    BoardAgent, BoardAgentState, BoardDetail, BoardMessage, BoardStatus, CreateBoardRequest,
+    EnlistAgentRequest, PostBoardMessageRequest, SwarmBoard, SwarmEvent, SwarmEventKind,
+    SwarmGraph, UsageStats,
+};
+use crate::orchestrator::dag::make_stream_sink;
+use crate::providers::BackendRequest;
+use crate::router::{BudgetGuard, ModelRouter};
+use crate::store::Store;
+use chrono::Utc;
+use parking_lot::Mutex;
+use serde_json::json;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+use uuid::Uuid;
+
+struct AgentSlot {
+    running: bool,
+    pending_hop: Option<u32>,
+    cancel: CancellationToken,
+}
+
+struct BoardRuntime {
+    semaphore: Arc<Semaphore>,
+    budget: BudgetGuard,
+    board_cancel: CancellationToken,
+}
+
+/// Reactive **Agent Swarm x Message Board** Actor Engine.
+///
+/// Persistent agents backed by `codex-cli`, `claude-cli`, `agy-cli`, `muse-cli`, `hermes-cli`,
+/// or HTTP/mock providers sit asleep (`waiting`) on shared message boards costing $0 until
+/// `@mentioned` by a human or another agent. Each agent keeps its own CLI session/thread ID,
+/// reads only unread delta messages, posts replies back to the board, and wakes downstream
+/// `@mentioned` peers with loop-depth & budget safety guards.
+#[derive(Clone)]
+pub struct BoardEngine {
+    config: Arc<LegatusConfig>,
+    store: Store,
+    events: EventBus,
+    router: ModelRouter,
+    runtimes: Arc<Mutex<HashMap<String, BoardRuntime>>>,
+    slots: Arc<Mutex<HashMap<(String, String), AgentSlot>>>,
+}
+
+impl BoardEngine {
+    pub fn new(
+        config: Arc<LegatusConfig>,
+        store: Store,
+        events: EventBus,
+        router: ModelRouter,
+    ) -> Self {
+        Self {
+            config,
+            store,
+            events,
+            router,
+            runtimes: Arc::new(Mutex::new(HashMap::new())),
+            slots: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn ensure_board_runtime(&self, board: &SwarmBoard) -> (Arc<Semaphore>, BudgetGuard, CancellationToken) {
+        let mut map = self.runtimes.lock();
+        let entry = map.entry(board.id.clone()).or_insert_with(|| BoardRuntime {
+            semaphore: Arc::new(Semaphore::new(board.max_concurrency.max(1))),
+            budget: BudgetGuard::new(board.max_budget_usd),
+            board_cancel: CancellationToken::new(),
+        });
+        (
+            entry.semaphore.clone(),
+            entry.budget.clone(),
+            entry.board_cancel.clone(),
+        )
+    }
+
+    pub fn create_board(&self, req: CreateBoardRequest) -> Result<BoardDetail> {
+        if req.name.trim().is_empty() {
+            return Err(LegatusError::Validation("board `name` cannot be empty".into()));
+        }
+
+        let now = Utc::now();
+        let board = SwarmBoard {
+            id: Uuid::new_v4().to_string(),
+            name: req.name.trim().to_string(),
+            department: if req.department.trim().is_empty() {
+                "EPD".to_string()
+            } else {
+                req.department.trim().to_string()
+            },
+            goal: req.goal.trim().to_string(),
+            working_dir: req.working_dir.clone(),
+            status: BoardStatus::Active,
+            max_concurrency: req
+                .max_concurrency
+                .unwrap_or(self.config.orchestrator.default_mission_concurrency)
+                .clamp(1, self.config.orchestrator.max_global_concurrency.max(1)),
+            max_messages: req.max_messages.unwrap_or(500).max(1),
+            max_hops: req.max_hops.unwrap_or(8).clamp(1, 64),
+            max_budget_usd: req
+                .max_budget_usd
+                .unwrap_or(self.config.orchestrator.default_max_budget_usd),
+            message_count: 0,
+            usage: UsageStats::default(),
+            created_at: now,
+            updated_at: now,
+        };
+
+        self.store.insert_board(&board)?;
+        self.ensure_board_runtime(&board);
+
+        self.events.emit(
+            SwarmEvent::new(
+                &board.id,
+                SwarmEventKind::BoardCreated,
+                format!(
+                    "Created swarm message board '{}' [{}] (max_hops={}, max_messages={})",
+                    board.name, board.department, board.max_hops, board.max_messages
+                ),
+            )
+            .with_data(json!({
+                "board_id": board.id,
+                "name": board.name,
+                "department": board.department,
+                "goal": board.goal,
+            })),
+        );
+
+        // Enlist initial agents (defer initial_brief posting until all agents are registered so rosters are complete).
+        let mut initial_briefs: Vec<(String, String)> = Vec::new();
+        for mut agent_req in req.agents {
+            let brief = agent_req.initial_brief.take();
+            let enlisted = self.enlist_agent(&board.id, agent_req)?;
+            if let Some(b) = brief
+                && !b.trim().is_empty() {
+                    initial_briefs.push((enlisted.handle, b));
+                }
+        }
+
+        for (handle, brief) in initial_briefs {
+            let _ = self.post_message(
+                &board.id,
+                PostBoardMessageRequest {
+                    sender: "coordinator".to_string(),
+                    sender_kind: "system".to_string(),
+                    content: format!("@{handle} {brief}"),
+                },
+            );
+        }
+
+        if let Some(msg) = req.initial_message
+            && !msg.trim().is_empty() {
+                let _ = self.post_message(
+                    &board.id,
+                    PostBoardMessageRequest {
+                        sender: "human".to_string(),
+                        sender_kind: "human".to_string(),
+                        content: msg,
+                    },
+                );
+            }
+
+        self.store.get_board_detail(&board.id)
+    }
+
+    pub fn enlist_agent(&self, board_id: &str, req: EnlistAgentRequest) -> Result<BoardAgent> {
+        let board = self.store.get_board(board_id)?;
+        let handle = normalize_handle(&req.handle)?;
+        let now = Utc::now();
+
+        let agent = BoardAgent {
+            id: Uuid::new_v4().to_string(),
+            board_id: board.id.clone(),
+            handle: handle.clone(),
+            role: if req.role.trim().is_empty() {
+                "legionnaire".to_string()
+            } else {
+                req.role.trim().to_string()
+            },
+            department: req
+                .department
+                .filter(|d| !d.trim().is_empty())
+                .unwrap_or_else(|| board.department.clone()),
+            route: if req.route.trim().is_empty() {
+                "cli-legion".to_string()
+            } else {
+                req.route.trim().to_string()
+            },
+            model_override: req.model_override,
+            system_prompt: req.system_prompt,
+            working_dir: req.working_dir.or_else(|| board.working_dir.clone()),
+            use_worktree: req.use_worktree,
+            state: BoardAgentState::Waiting,
+            session_id: None,
+            last_provider: None,
+            last_model: None,
+            last_seen_seq: 0,
+            messages_sent: 0,
+            messages_received: 0,
+            usage: UsageStats::default(),
+            created_at: now,
+            last_active_at: None,
+        };
+
+        self.store.upsert_board_agent(&agent)?;
+
+        self.events.emit(
+            SwarmEvent::new(
+                &board.id,
+                SwarmEventKind::BoardAgentEnlisted,
+                format!(
+                    "Enlisted @{} ({}) on board '{}' via route '{}'",
+                    agent.handle, agent.role, board.name, agent.route
+                ),
+            )
+            .with_agent(&agent.handle)
+            .with_data(json!({
+                "board_id": board.id,
+                "handle": agent.handle,
+                "role": agent.role,
+                "route": agent.route,
+                "department": agent.department,
+            })),
+        );
+
+        if let Some(brief) = req.initial_brief
+            && !brief.trim().is_empty() {
+                let _ = self.post_message(
+                    &board.id,
+                    PostBoardMessageRequest {
+                        sender: "coordinator".to_string(),
+                        sender_kind: "system".to_string(),
+                        content: format!("@{handle} {brief}"),
+                    },
+                );
+            }
+
+        Ok(agent)
+    }
+
+    pub fn post_message(
+        &self,
+        board_id: &str,
+        req: PostBoardMessageRequest,
+    ) -> Result<BoardMessage> {
+        self.post_message_internal(
+            board_id,
+            req.sender,
+            req.sender_kind,
+            req.content,
+            0,
+            None,
+            None,
+            0,
+            UsageStats::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn post_message_internal(
+        &self,
+        board_id: &str,
+        sender: String,
+        sender_kind: String,
+        content: String,
+        hop_depth: u32,
+        provider: Option<String>,
+        model: Option<String>,
+        duration_ms: u64,
+        usage: UsageStats,
+    ) -> Result<BoardMessage> {
+        if content.trim().is_empty() {
+            return Err(LegatusError::Validation("message `content` cannot be empty".into()));
+        }
+
+        let board = self.store.get_board(board_id)?;
+        let sender_norm = sender.trim().trim_start_matches('@').to_lowercase();
+        let mentions = extract_mentions(&content, &sender_norm);
+
+        let msg = BoardMessage {
+            id: Uuid::new_v4().to_string(),
+            board_id: board.id.clone(),
+            seq: 0,
+            sender: sender_norm.clone(),
+            sender_kind: sender_kind.clone(),
+            mentions: mentions.clone(),
+            content,
+            hop_depth,
+            provider: provider.clone(),
+            model: model.clone(),
+            duration_ms,
+            usage,
+            created_at: Utc::now(),
+        };
+
+        let saved = self.store.insert_board_message(msg)?;
+
+        self.events.emit(
+            SwarmEvent::new(
+                &board.id,
+                SwarmEventKind::BoardMessagePosted,
+                format!(
+                    "#{} [@{}] {}",
+                    saved.seq,
+                    saved.sender,
+                    truncate_str(&saved.content, 180)
+                ),
+            )
+            .with_agent(&saved.sender)
+            .with_data(json!({
+                "board_id": saved.board_id,
+                "seq": saved.seq,
+                "sender": saved.sender,
+                "sender_kind": saved.sender_kind,
+                "mentions": saved.mentions,
+                "hop_depth": saved.hop_depth,
+                "provider": saved.provider,
+                "model": saved.model,
+            })),
+        );
+
+        // Trigger reactive wakeups if the board is active and within safety limits.
+        if board.status == BoardStatus::Active
+            && saved.seq <= board.max_messages
+            && hop_depth < board.max_hops
+            && !mentions.is_empty()
+        {
+            let agents = self.store.list_board_agents(&board.id)?;
+            let mention_all = mentions.iter().any(|m| m == "all");
+            let mention_set: HashSet<&str> = mentions.iter().map(String::as_str).collect();
+
+            for agent in agents {
+                if agent.handle == sender_norm {
+                    continue;
+                }
+                if matches!(agent.state, BoardAgentState::Paused | BoardAgentState::Stopped) {
+                    continue;
+                }
+                if mention_all || mention_set.contains(agent.handle.as_str()) {
+                    let _ = self
+                        .store
+                        .increment_agent_received(&board.id, &agent.handle);
+                    self.schedule_wakeup(&board, &agent.handle, hop_depth + 1);
+                }
+            }
+        }
+
+        Ok(saved)
+    }
+
+    fn schedule_wakeup(&self, board: &SwarmBoard, handle: &str, next_hop: u32) {
+        let key = (board.id.clone(), handle.to_string());
+        let (should_spawn, agent_cancel) = {
+            let mut slots = self.slots.lock();
+            if let Some(slot) = slots.get_mut(&key) {
+                if slot.running {
+                    // Already working: queue wakeup so it processes newly arrived unread messages right after.
+                    slot.pending_hop = Some(match slot.pending_hop {
+                        Some(existing) => existing.min(next_hop),
+                        None => next_hop,
+                    });
+                    return;
+                }
+                slot.running = true;
+                slot.pending_hop = None;
+                slot.cancel = CancellationToken::new();
+                (true, slot.cancel.clone())
+            } else {
+                let cancel = CancellationToken::new();
+                slots.insert(
+                    key.clone(),
+                    AgentSlot {
+                        running: true,
+                        pending_hop: None,
+                        cancel: cancel.clone(),
+                    },
+                );
+                (true, cancel)
+            }
+        };
+
+        if !should_spawn {
+            return;
+        }
+
+        let engine = self.clone();
+        let board_id = board.id.clone();
+        let handle = handle.to_string();
+        let (sem, budget, board_cancel) = self.ensure_board_runtime(board);
+
+        tokio::spawn(async move {
+            let mut current_hop = next_hop;
+            loop {
+                if board_cancel.is_cancelled() || agent_cancel.is_cancelled() {
+                    break;
+                }
+
+                // Check board still active & under message cap.
+                let Ok(b) = engine.store.get_board(&board_id) else {
+                    break;
+                };
+                if b.status != BoardStatus::Active || b.message_count >= b.max_messages {
+                    break;
+                }
+
+                let Ok(agent) = engine.store.get_board_agent(&board_id, &handle) else {
+                    break;
+                };
+                if matches!(agent.state, BoardAgentState::Paused | BoardAgentState::Stopped) {
+                    break;
+                }
+
+                // Fetch unread messages since this agent's last watermark.
+                let unread_all = engine
+                    .store
+                    .list_board_messages(&board_id, agent.last_seen_seq, 200)
+                    .unwrap_or_default();
+                let max_seq = unread_all
+                    .last()
+                    .map(|m| m.seq)
+                    .unwrap_or(agent.last_seen_seq);
+                let unread: Vec<BoardMessage> = unread_all
+                    .into_iter()
+                    .filter(|m| m.sender != handle)
+                    .collect();
+                if unread.is_empty() {
+                    break;
+                }
+
+                // Acquire board concurrency slot.
+                let turn_cancel = CancellationToken::new();
+                let bc = board_cancel.clone();
+                let ac = agent_cancel.clone();
+                let tc = turn_cancel.clone();
+                let cancel_bridge = tokio::spawn(async move {
+                    tokio::select! {
+                        _ = bc.cancelled() => tc.cancel(),
+                        _ = ac.cancelled() => tc.cancel(),
+                        _ = tc.cancelled() => {}
+                    }
+                });
+
+                let permit = tokio::select! {
+                    _ = turn_cancel.cancelled() => {
+                        cancel_bridge.abort();
+                        break;
+                    }
+                    p = sem.clone().acquire_owned() => match p {
+                        Ok(p) => p,
+                        Err(_) => {
+                            cancel_bridge.abort();
+                            break;
+                        }
+                    }
+                };
+
+                // Transition agent Waiting -> Working.
+                let _ = engine.store.update_board_agent_state(
+                    &board_id,
+                    &handle,
+                    BoardAgentState::Working,
+                );
+                engine.events.emit(
+                    SwarmEvent::new(
+                        &board_id,
+                        SwarmEventKind::BoardAgentStateChanged,
+                        format!("@{} woke up (hop #{}, {} unread messages)", handle, current_hop, unread.len()),
+                    )
+                    .with_agent(&handle)
+                    .with_data(json!({
+                        "board_id": board_id,
+                        "handle": handle,
+                        "state": "working",
+                        "hop_depth": current_hop,
+                        "unread_count": unread.len(),
+                    })),
+                );
+
+                let roster = engine
+                    .store
+                    .list_board_agents(&board_id)
+                    .unwrap_or_default();
+                let (sys_prompt, user_prompt) = build_board_turn_prompts(&b, &agent, &roster, &unread);
+
+                let sink = make_stream_sink(
+                    engine.events.clone(),
+                    board_id.clone(),
+                    agent.id.clone(),
+                    handle.clone(),
+                );
+
+                let req = BackendRequest {
+                    agent_name: handle.clone(),
+                    phase: "board_turn".to_string(),
+                    system_prompt: Some(sys_prompt),
+                    prompt: user_prompt,
+                    model_override: agent.model_override.clone(),
+                    working_dir: agent.working_dir.clone().or_else(|| b.working_dir.clone()),
+                    use_worktree: agent.use_worktree,
+                    resume_session_id: agent.session_id.clone(),
+                    json_schema: None,
+                    max_tokens: None,
+                    temperature: None,
+                    max_budget_usd: None,
+                    stream_sink: Some(sink),
+                    cancel: turn_cancel.clone(),
+                };
+
+                let timeout_secs = engine.config.orchestrator.default_task_timeout_secs;
+                let res = engine
+                    .router
+                    .execute(
+                        &board_id,
+                        Some(&agent.id),
+                        &agent.route,
+                        req,
+                        timeout_secs,
+                        Some(&budget),
+                    )
+                    .await;
+
+                drop(permit);
+                turn_cancel.cancel();
+                cancel_bridge.abort();
+
+                match res {
+                    Ok(resp) => {
+                        let _ = engine.store.record_board_agent_turn(
+                            &board_id,
+                            &handle,
+                            resp.session_id.as_deref(),
+                            &resp.provider,
+                            &resp.model,
+                            max_seq,
+                            &resp.usage,
+                        );
+
+                        // Process any dynamic `[[ENLIST ...]]` directives emitted by the agent.
+                        for enlist_req in extract_enlist_directives(&resp.content) {
+                            if let Err(e) = engine.enlist_agent(&board_id, enlist_req) {
+                                warn!("dynamic board enlist ignored: {e}");
+                            }
+                        }
+
+                        // Post the agent's reply back onto the Message Board (which cascades `@mentions`!).
+                        if !resp.content.trim().is_empty()
+                            && let Err(e) = engine.post_message_internal(
+                                &board_id,
+                                handle.clone(),
+                                "agent".to_string(),
+                                resp.content,
+                                current_hop,
+                                Some(resp.provider),
+                                Some(resp.model),
+                                resp.duration_ms,
+                                resp.usage,
+                            ) {
+                                warn!("failed posting board reply from @{handle}: {e}");
+                            }
+                    }
+                    Err(LegatusError::Cancelled(_)) => {
+                        info!("board agent @{handle} turn cancelled");
+                        break;
+                    }
+                    Err(err) => {
+                        warn!("board agent @{handle} failed: {err}");
+                        let _ = engine.post_message_internal(
+                            &board_id,
+                            "system".to_string(),
+                            "system".to_string(),
+                            format!("@{handle} encountered an execution error: {err}"),
+                            b.max_hops, // do not cascade error notices
+                            None,
+                            None,
+                            0,
+                            UsageStats::default(),
+                        );
+                    }
+                }
+
+                // Check if new mentions arrived while we were working.
+                let next_pending = {
+                    let mut slots = engine.slots.lock();
+                    if let Some(slot) = slots.get_mut(&(board_id.clone(), handle.clone())) {
+                        if let Some(hop) = slot.pending_hop.take() {
+                            Some(hop)
+                        } else {
+                            slot.running = false;
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some(hop) = next_pending {
+                    current_hop = hop;
+                    continue;
+                } else {
+                    break;
+                }
+            }
+
+            // Ensure slot marked idle and persisted state returns to Waiting (unless Stopped/Paused).
+            {
+                let mut slots = engine.slots.lock();
+                if let Some(slot) = slots.get_mut(&(board_id.clone(), handle.clone())) {
+                    slot.running = false;
+                    slot.pending_hop = None;
+                }
+            }
+
+            if let Ok(a) = engine.store.get_board_agent(&board_id, &handle)
+                && a.state == BoardAgentState::Working {
+                    let _ = engine.store.update_board_agent_state(
+                        &board_id,
+                        &handle,
+                        BoardAgentState::Waiting,
+                    );
+                    engine.events.emit(
+                        SwarmEvent::new(
+                            &board_id,
+                            SwarmEventKind::BoardAgentStateChanged,
+                            format!("@{handle} finished turn and returned to waiting"),
+                        )
+                        .with_agent(&handle)
+                        .with_data(json!({
+                            "board_id": board_id,
+                            "handle": handle,
+                            "state": "waiting",
+                        })),
+                    );
+                }
+        });
+    }
+
+    pub fn pause_board(&self, board_id: &str) -> Result<SwarmBoard> {
+        let _ = self.store.get_board(board_id)?;
+        self.store.update_board_status(board_id, BoardStatus::Paused)?;
+        self.events.emit(SwarmEvent::new(
+            board_id,
+            SwarmEventKind::BoardStatusChanged,
+            "Board paused — agents will not wake on new @mentions until resumed",
+        ));
+        self.store.get_board(board_id)
+    }
+
+    pub fn resume_board(&self, board_id: &str) -> Result<SwarmBoard> {
+        let _ = self.store.get_board(board_id)?;
+        self.store.update_board_status(board_id, BoardStatus::Active)?;
+        let board = self.store.get_board(board_id)?;
+        self.ensure_board_runtime(&board);
+        self.events.emit(SwarmEvent::new(
+            board_id,
+            SwarmEventKind::BoardStatusChanged,
+            "Board resumed — agents are listening for @mentions",
+        ));
+        Ok(board)
+    }
+
+    pub fn stop_board(&self, board_id: &str) -> Result<SwarmBoard> {
+        let _ = self.store.get_board(board_id)?;
+        if let Some(rt) = self.runtimes.lock().remove(board_id) {
+            rt.board_cancel.cancel();
+        }
+        self.store.update_board_status(board_id, BoardStatus::Stopped)?;
+        for agent in self.store.list_board_agents(board_id)? {
+            let _ = self.store.update_board_agent_state(
+                board_id,
+                &agent.handle,
+                BoardAgentState::Stopped,
+            );
+        }
+        self.events.emit(SwarmEvent::new(
+            board_id,
+            SwarmEventKind::BoardStatusChanged,
+            "Board stopped and all running CLI agents terminated",
+        ));
+        self.store.get_board(board_id)
+    }
+
+    pub fn stop_agent(&self, board_id: &str, handle: &str) -> Result<BoardAgent> {
+        let norm = normalize_handle(handle)?;
+        let _ = self.store.get_board_agent(board_id, &norm)?;
+        if let Some(slot) = self.slots.lock().get(&(board_id.to_string(), norm.clone())) {
+            slot.cancel.cancel();
+        }
+        self.store
+            .update_board_agent_state(board_id, &norm, BoardAgentState::Stopped)?;
+        self.events.emit(
+            SwarmEvent::new(
+                board_id,
+                SwarmEventKind::BoardAgentStateChanged,
+                format!("@{norm} stopped by operator"),
+            )
+            .with_agent(&norm)
+            .with_data(json!({ "handle": norm, "state": "stopped" })),
+        );
+        self.store.get_board_agent(board_id, &norm)
+    }
+
+    pub fn is_board_idle(&self, board_id: &str) -> bool {
+        let slots = self.slots.lock();
+        !slots
+            .iter()
+            .any(|((bid, _), slot)| bid == board_id && (slot.running || slot.pending_hop.is_some()))
+    }
+
+    /// Wait until every agent on `board_id` returns to `waiting` (or `timeout` elapses).
+    pub async fn wait_until_idle(&self, board_id: &str, timeout: Duration) -> Result<BoardDetail> {
+        let deadline = Instant::now() + timeout;
+        // Brief initial yield so freshly spawned wakeups register before polling idle.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        while Instant::now() < deadline {
+            if self.is_board_idle(board_id) {
+                return self.store.get_board_detail(board_id);
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        self.store.get_board_detail(board_id)
+    }
+
+    pub fn graph(&self, board_id: Option<&str>) -> Result<SwarmGraph> {
+        self.store.build_swarm_graph(board_id)
+    }
+}
+
+fn build_board_turn_prompts(
+    board: &SwarmBoard,
+    agent: &BoardAgent,
+    roster: &[BoardAgent],
+    unread: &[BoardMessage],
+) -> (String, String) {
+    let roster_lines: Vec<String> = roster
+        .iter()
+        .map(|a| {
+            let marker = if a.handle == agent.handle {
+                " (YOU)"
+            } else {
+                ""
+            };
+            format!(
+                "- @{} [role: {}, route: {}, state: {}]{}",
+                a.handle,
+                a.role,
+                a.route,
+                a.state.as_str(),
+                marker
+            )
+        })
+        .collect();
+
+    let custom_sys = agent
+        .system_prompt
+        .as_deref()
+        .map(|s| format!("\n\nCustom instructions:\n{s}"))
+        .unwrap_or_default();
+
+    let sys = format!(
+        "You are `@{}` (role: {}, department: {}) on the LEGATUS Swarm Message Board `{}`.\n\
+Board Goal: {}\n\n\
+Team Roster on this Board:\n{}\n\n\
+Message Board Protocol:\n\
+1. Read the unread board messages below and perform your assigned work.\n\
+2. Your entire response will be posted publicly onto the shared Message Board.\n\
+3. To wake another agent and hand off work or request review, mention them explicitly using `@handle` (or `@all`).\n\
+4. Only `@mention` agents who genuinely need to take action next; when your work is done and needs no further action, post your clear conclusion without unnecessary `@mentions` so the swarm settles cleanly.\n\
+5. Optional: to enlist a brand-new specialist onto this board, include:\n\
+   [[ENLIST handle=\"qa-bot\" route=\"codex-cli\" role=\"QA Engineer\"]]Opening task brief[[/ENLIST]]{custom_sys}",
+        agent.handle,
+        agent.role,
+        agent.department,
+        board.name,
+        if board.goal.is_empty() {
+            "(collaborate to fulfill requests on the board)"
+        } else {
+            &board.goal
+        },
+        roster_lines.join("\n"),
+    );
+
+    let mut prompt = String::from("## Unread Board Messages\n\n");
+    for m in unread {
+        prompt.push_str(&format!(
+            "[#{} | @{} ({}) | {}]\n{}\n\n",
+            m.seq,
+            m.sender,
+            m.sender_kind,
+            m.created_at.format("%H:%M:%S"),
+            m.content
+        ));
+    }
+    prompt.push_str(&format!(
+        "Respond as `@{}` to the unread messages above.",
+        agent.handle
+    ));
+
+    (sys, prompt)
+}
+
+/// Normalize and validate a board agent handle (`a-z`, `0-9`, `-`, `_`, max 32 chars).
+pub fn normalize_handle(raw: &str) -> Result<String> {
+    let cleaned = raw.trim().trim_start_matches('@').to_lowercase();
+    if cleaned.is_empty() || cleaned.len() > 32 {
+        return Err(LegatusError::Validation(format!(
+            "invalid handle '{raw}': must be 1..=32 chars"
+        )));
+    }
+    if matches!(cleaned.as_str(), "all" | "human" | "system" | "coordinator") {
+        return Err(LegatusError::Validation(format!(
+            "handle '{cleaned}' is reserved"
+        )));
+    }
+    if !cleaned
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+    {
+        return Err(LegatusError::Validation(format!(
+            "invalid handle '{raw}': only a-z, 0-9, '-', '_' allowed"
+        )));
+    }
+    Ok(cleaned)
+}
+
+/// Extract deduplicated `@mentions` from board message text, ignoring email addresses and self-mentions.
+pub fn extract_mentions(text: &str, sender: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            // Skip email addresses like user@domain.com
+            let prev_is_ident = i > 0
+                && (bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'.'
+                    || bytes[i - 1] == b'_');
+            if !prev_is_ident {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric()
+                        || bytes[end] == b'-'
+                        || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                if end > start {
+                    let handle = text[start..end].to_lowercase();
+                    if handle != sender && seen.insert(handle.clone()) {
+                        out.push(handle);
+                    }
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    out
+}
+
+/// Extract optional `[[ENLIST handle="..." route="..." role="..."]]brief[[/ENLIST]]` directives.
+pub fn extract_enlist_directives(text: &str) -> Vec<EnlistAgentRequest> {
+    let mut out = Vec::new();
+    let mut cursor = text;
+    while let Some(start) = cursor.find("[[ENLIST ") {
+        let after = &cursor[start + "[[ENLIST ".len()..];
+        let Some(header_end) = after.find("]]") else {
+            break;
+        };
+        let header = &after[..header_end];
+        let body_start = &after[header_end + 2..];
+        let Some(close_idx) = body_start.find("[[/ENLIST]]") else {
+            break;
+        };
+        let brief = body_start[..close_idx].trim();
+        if let Some(handle) = parse_attr(header, "handle") {
+            let route = parse_attr(header, "route").unwrap_or_else(|| "cli-legion".to_string());
+            let role = parse_attr(header, "role").unwrap_or_else(|| "specialist".to_string());
+            let department = parse_attr(header, "department");
+            out.push(EnlistAgentRequest {
+                handle,
+                role,
+                department,
+                route,
+                model_override: parse_attr(header, "model"),
+                system_prompt: None,
+                working_dir: None,
+                use_worktree: None,
+                initial_brief: if brief.is_empty() {
+                    None
+                } else {
+                    Some(brief.to_string())
+                },
+            });
+        }
+        cursor = &body_start[close_idx + "[[/ENLIST]]".len()..];
+    }
+    out
+}
+
+fn parse_attr(header: &str, name: &str) -> Option<String> {
+    let needle = format!("{name}=\"");
+    let start = header.find(&needle)? + needle.len();
+    let rest = &header[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars).collect();
+        out.push_str("...");
+        out
+    }
+}

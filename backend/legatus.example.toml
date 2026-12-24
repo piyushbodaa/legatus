@@ -1,0 +1,219 @@
+# Legatus Model & Swarm Orchestrator Configuration
+# Copy to `legatus.toml` or pass `--config path/to/legatus.toml`.
+# Environment variables (OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY,
+# OPENROUTER_API_KEY, OLLAMA_HOST) are also auto-detected at startup,
+# along with installed CLIs (`claude`, `codex`).
+
+[server]
+host = "127.0.0.1"
+port = 7700
+cors_origins = ["*"]
+
+[storage]
+database_path = "./data/legatus.db"
+
+[orchestrator]
+# Maximum number of concurrent agents executing across the entire legion
+max_global_concurrency = 32
+# Default per-mission concurrency cap
+default_mission_concurrency = 8
+# Default per-agent execution timeout in seconds
+default_task_timeout_secs = 600
+# Maximum automatic critic revision loops per task
+default_max_revisions = 1
+# Default mission budget cap in USD (0 = unlimited)
+default_max_budget_usd = 0.0
+
+[circuit_breaker]
+failure_threshold = 3
+cooldown_secs = 30
+half_open_max_probes = 1
+
+# ---------------------------------------------------------------------------
+# Role / Tier Routes
+# Each route defines an ordered strategy across one or more registered
+# backends. `load_balance` can be: "priority", "round_robin", or "least_busy".
+# ---------------------------------------------------------------------------
+
+[routes.commander]
+description = "Strategic planner & final synthesizer (high reasoning)"
+load_balance = "priority"
+targets = ["claude-cli-opus", "codex-cli-high", "agy-cli", "muse-cli", "hermes-cli", "anthropic", "openai", "gemini", "ollama", "mock"]
+max_retries = 2
+
+[routes.centurion]
+description = "Cohort lead / complex specialist worker"
+load_balance = "least_busy"
+targets = ["claude-cli", "codex-cli", "agy-cli", "muse-cli", "hermes-cli", "anthropic", "openai", "openrouter", "gemini", "ollama", "mock"]
+max_retries = 2
+
+[routes.legionnaire]
+description = "High-throughput parallel swarm worker balancing across Codex, Claude Code, Antigravity, Muse Code, and Hermes CLIs"
+load_balance = "round_robin"
+targets = ["codex-cli", "claude-cli", "agy-cli", "muse-cli", "hermes-cli", "openai", "anthropic", "openrouter", "gemini", "ollama", "mock"]
+max_retries = 2
+
+[routes.cli-legion]
+description = "Pure 6-CLI swarm pool across Grok Build, Codex, Claude Code, Antigravity, Muse Code, and Hermes"
+load_balance = "round_robin"
+targets = ["grok-cli", "codex-cli", "claude-cli", "agy-cli", "muse-cli", "hermes-cli"]
+max_retries = 2
+
+[routes.critic]
+description = "Independent verification & quality review agent"
+load_balance = "priority"
+targets = ["codex-cli-high", "claude-cli", "openai", "anthropic", "gemini", "mock"]
+max_retries = 1
+
+[routes.mock]
+description = "Offline zero-cost simulation route for testing large swarms"
+load_balance = "round_robin"
+targets = ["mock"]
+max_retries = 0
+
+# ---------------------------------------------------------------------------
+# Backend Definitions
+# Built-in kinds:
+#   - claude_cli  : Claude Code CLI (`claude -p --output-format stream-json`)
+#   - codex_cli   : OpenAI Codex CLI (`codex exec --json -o <tmpfile>`)
+#   - custom_cli  : Any custom CLI binary (opencode, pi, gemini, scripts)
+#   - openai      : OpenAI & OpenAI-compatible APIs (OpenRouter, vLLM, Groq)
+#   - anthropic   : Anthropic Messages API
+#   - gemini      : Google Gemini API
+#   - ollama      : Local Ollama server
+#   - mock        : Fast deterministic simulator
+# ---------------------------------------------------------------------------
+
+[providers.grok-cli]
+kind = "grok_cli"
+enabled = true
+binary = "grok"
+effort = "medium"
+permission_mode = "auto"
+max_concurrency = 6
+
+[providers.claude-cli]
+kind = "claude_cli"
+enabled = true
+binary = "claude"
+model = "sonnet"
+effort = "medium"
+permission_mode = "auto"
+max_concurrency = 6
+use_worktree = false
+no_session_persistence = false
+# Optional: restrict tools or cap per-invocation spend
+# allowed_tools = ["Read", "Edit", "Bash", "Grep", "Glob"]
+# max_budget_usd = 2.0
+
+[providers.claude-cli-opus]
+kind = "claude_cli"
+enabled = true
+binary = "claude"
+model = "opus"
+effort = "high"
+permission_mode = "auto"
+max_concurrency = 3
+use_worktree = false
+
+[providers.codex-cli]
+kind = "codex_cli"
+enabled = true
+binary = "codex"
+# Leave model unset to inherit your ~/.codex/config.toml default
+effort = "medium"
+sandbox = "workspace-write"
+skip_git_repo_check = true
+ephemeral = false
+max_concurrency = 6
+use_worktree = false
+
+[providers.codex-cli-high]
+kind = "codex_cli"
+enabled = true
+binary = "codex"
+effort = "high"
+sandbox = "workspace-write"
+skip_git_repo_check = true
+max_concurrency = 3
+
+[providers.agy-cli]
+kind = "agy_cli"
+enabled = true
+binary = "agy"
+effort = "medium"
+agy_mode = "auto"
+agy_sandbox = false
+dangerously_skip_permissions = false
+no_server = false
+max_concurrency = 6
+
+[providers.muse-cli]
+kind = "muse_cli"
+enabled = true
+binary = "muse"
+cli_provider = "meta"
+effort = "medium"
+approval_mode = "never"
+max_concurrency = 6
+
+[providers.hermes-cli]
+kind = "hermes_cli"
+enabled = true
+binary = "hermes"
+effort = "medium"
+yolo = false
+max_concurrency = 6
+
+[providers.openai]
+kind = "openai"
+enabled = true
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+model = "gpt-4.1"
+max_concurrency = 16
+input_cost_per_million = 2.0
+output_cost_per_million = 8.0
+
+[providers.openrouter]
+kind = "openai"
+enabled = true
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+model = "anthropic/claude-sonnet-4"
+max_concurrency = 16
+
+[providers.anthropic]
+kind = "anthropic"
+enabled = true
+base_url = "https://api.anthropic.com"
+api_key_env = "ANTHROPIC_API_KEY"
+model = "claude-sonnet-4-20250514"
+max_concurrency = 12
+input_cost_per_million = 3.0
+output_cost_per_million = 15.0
+
+[providers.gemini]
+kind = "gemini"
+enabled = true
+base_url = "https://generativelanguage.googleapis.com"
+api_key_env = "GEMINI_API_KEY"
+model = "gemini-2.5-pro"
+max_concurrency = 16
+input_cost_per_million = 1.25
+output_cost_per_million = 10.0
+
+[providers.ollama]
+kind = "ollama"
+enabled = false
+base_url = "http://127.0.0.1:11434"
+model = "qwen2.5-coder:14b"
+max_concurrency = 4
+
+[providers.mock]
+kind = "mock"
+enabled = true
+model = "legatus-sim-v1"
+max_concurrency = 128
+# Simulated per-call latency in ms for realistic swarm demos
+simulated_latency_ms = 80

@@ -1,0 +1,780 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use uuid::Uuid;
+
+/// High-level orchestration topology for a mission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[derive(Default)]
+pub enum Topology {
+    /// Hierarchical Roman Legion:
+    /// Legatus (Commander) plans DAG -> Parallel Cohorts execute -> Optional Tribune/Critic verifies -> Commander synthesizes.
+    #[default]
+    Legion,
+    /// Parallel Swarm (Map-Reduce / Fan-Out):
+    /// Spawn N agents (or custom squad / sharded tasks) concurrently -> Share blackboard -> Synthesizer aggregates.
+    Swarm,
+    /// Multi-round Adversarial Council / Debate:
+    /// Heterogeneous models/CLIs propose, cross-critique over K rounds, then reach consensus.
+    Council,
+    /// Deterministic Explicit DAG:
+    /// Execute a caller-supplied dependency graph with per-node routes/providers/workspaces.
+    Dag,
+}
+
+
+/// Lifecycle state of a mission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionStatus {
+    Pending,
+    Planning,
+    Running,
+    Synthesizing,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl MissionStatus {
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Planning => "planning",
+            Self::Running => "running",
+            Self::Synthesizing => "synthesizing",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "pending" => Self::Pending,
+            "planning" => Self::Planning,
+            "running" => Self::Running,
+            "synthesizing" => Self::Synthesizing,
+            "completed" => Self::Completed,
+            "failed" => Self::Failed,
+            "cancelled" => Self::Cancelled,
+            _ => Self::Pending,
+        }
+    }
+}
+
+/// Lifecycle state of an individual task node inside a mission DAG.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Pending,
+    Ready,
+    Running,
+    Verifying,
+    Completed,
+    Failed,
+    Skipped,
+    Cancelled,
+}
+
+impl TaskStatus {
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Failed | Self::Skipped | Self::Cancelled
+        )
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Ready => "ready",
+            Self::Running => "running",
+            Self::Verifying => "verifying",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "pending" => Self::Pending,
+            "ready" => Self::Ready,
+            "running" => Self::Running,
+            "verifying" => Self::Verifying,
+            "completed" => Self::Completed,
+            "failed" => Self::Failed,
+            "skipped" => Self::Skipped,
+            "cancelled" => Self::Cancelled,
+            _ => Self::Pending,
+        }
+    }
+}
+
+/// Token & cost telemetry returned by CLI agents and API providers.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageStats {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub cost_usd: f64,
+    pub num_turns: u32,
+}
+
+impl UsageStats {
+    pub fn add_assign(&mut self, other: &UsageStats) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.cached_tokens = self.cached_tokens.saturating_add(other.cached_tokens);
+        self.cost_usd += other.cost_usd;
+        self.num_turns = self.num_turns.saturating_add(other.num_turns);
+    }
+
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+}
+
+/// Optional per-agent specification for Swarm or Council missions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSpec {
+    pub name: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    /// Route name (e.g. "legionnaire", "commander") OR direct provider name (e.g. "claude-cli", "codex-cli").
+    #[serde(default)]
+    pub route: Option<String>,
+    #[serde(default)]
+    pub model_override: Option<String>,
+    /// Optional task/shard prompt override for this specific agent.
+    #[serde(default)]
+    pub task_prompt: Option<String>,
+    /// Optional working directory override for CLI agents.
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    /// Whether CLI agents should run in an isolated git worktree.
+    #[serde(default)]
+    pub use_worktree: Option<bool>,
+}
+
+/// Explicit task node specification for `Topology::Dag` or planner output.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskNodeSpec {
+    /// Logical key within the mission (e.g., "plan_api", "impl_auth", "write_tests").
+    pub key: String,
+    pub title: String,
+    pub description: String,
+    #[serde(default = "default_worker_role")]
+    pub role: String,
+    /// Route or direct provider name.
+    #[serde(default = "default_legionnaire_route")]
+    pub route: String,
+    #[serde(default)]
+    pub model_override: Option<String>,
+    /// Keys of upstream tasks that must complete before this task runs.
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    /// Optional quality verification rubric for critic review.
+    #[serde(default)]
+    pub verification_criteria: Option<String>,
+    /// Optional system prompt override.
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    /// Optional working directory for CLI agents.
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    /// Optional git worktree isolation override for CLI agents.
+    #[serde(default)]
+    pub use_worktree: Option<bool>,
+    /// Priority (higher runs first when multiple tasks are ready).
+    #[serde(default)]
+    pub priority: i32,
+}
+
+fn default_worker_role() -> String {
+    "legionnaire".to_string()
+}
+
+fn default_legionnaire_route() -> String {
+    "legionnaire".to_string()
+}
+
+/// Request payload to create and launch a new mission.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateMissionRequest {
+    pub objective: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub topology: Topology,
+    /// Optional working directory passed to CLI agents (`claude`, `codex`, `custom_cli`).
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    /// Route or provider for Commander (planning & synthesis).
+    #[serde(default)]
+    pub commander_route: Option<String>,
+    /// Default route or provider for worker Legionnaires.
+    #[serde(default)]
+    pub worker_route: Option<String>,
+    /// Optional route or provider for Tribune/Critic verification.
+    #[serde(default)]
+    pub critic_route: Option<String>,
+    /// Maximum concurrent agents for this mission.
+    #[serde(default)]
+    pub max_concurrency: Option<usize>,
+    /// Number of agents to spawn in Swarm mode (when `agents` is empty).
+    #[serde(default)]
+    pub swarm_size: Option<usize>,
+    /// Number of debate rounds in Council mode (default: 2).
+    #[serde(default)]
+    pub council_rounds: Option<usize>,
+    /// Enable critic verification & automatic revision loop on worker outputs.
+    #[serde(default)]
+    pub enable_critic: bool,
+    /// Maximum revision cycles per task if critic rejects output.
+    #[serde(default)]
+    pub max_revisions: Option<u32>,
+    /// Maximum USD budget for this mission (0 or None = server default / unlimited).
+    #[serde(default)]
+    pub max_budget_usd: Option<f64>,
+    /// Per-agent timeout override in seconds.
+    #[serde(default)]
+    pub task_timeout_secs: Option<u64>,
+    /// Whether CLI workers should run in isolated git worktrees.
+    #[serde(default)]
+    pub use_worktree: Option<bool>,
+    /// Allow workers in Legion/DAG mode to dynamically spawn sub-tasks (up to `max_dynamic_tasks`).
+    #[serde(default)]
+    pub allow_dynamic_spawning: bool,
+    /// Cap on dynamically spawned tasks to prevent runaway recursion.
+    #[serde(default)]
+    pub max_dynamic_tasks: Option<usize>,
+    /// Custom squad roster for Swarm or Council topologies.
+    #[serde(default)]
+    pub agents: Vec<AgentSpec>,
+    /// Explicit DAG nodes for `Topology::Dag`.
+    #[serde(default)]
+    pub tasks: Vec<TaskNodeSpec>,
+    /// Initial key-value seed entries placed on the shared blackboard before launch.
+    #[serde(default)]
+    pub initial_blackboard: HashMap<String, Value>,
+    /// Arbitrary metadata tags attached to the mission.
+    #[serde(default)]
+    pub metadata: HashMap<String, Value>,
+}
+
+/// Persisted mission record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Mission {
+    pub id: String,
+    pub title: String,
+    pub objective: String,
+    pub topology: Topology,
+    pub status: MissionStatus,
+    pub working_dir: Option<String>,
+    pub commander_route: String,
+    pub worker_route: String,
+    pub critic_route: Option<String>,
+    pub max_concurrency: usize,
+    pub enable_critic: bool,
+    pub max_revisions: u32,
+    pub max_budget_usd: f64,
+    pub final_output: Option<String>,
+    pub error: Option<String>,
+    pub usage: UsageStats,
+    pub config_json: Value,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+/// Persisted task node belonging to a mission.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskNode {
+    pub id: String,
+    pub mission_id: String,
+    pub key: String,
+    pub title: String,
+    pub description: String,
+    pub role: String,
+    pub route: String,
+    pub model_override: Option<String>,
+    pub depends_on: Vec<String>,
+    pub verification_criteria: Option<String>,
+    pub system_prompt: Option<String>,
+    pub working_dir: Option<String>,
+    pub use_worktree: Option<bool>,
+    pub priority: i32,
+    pub status: TaskStatus,
+    pub attempts: u32,
+    pub revisions: u32,
+    pub assigned_provider: Option<String>,
+    pub assigned_model: Option<String>,
+    pub session_id: Option<String>,
+    pub output: Option<String>,
+    pub critic_feedback: Option<String>,
+    pub error: Option<String>,
+    pub usage: UsageStats,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+impl TaskNode {
+    pub fn from_spec(mission_id: &str, spec: TaskNodeSpec) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            mission_id: mission_id.to_string(),
+            key: spec.key,
+            title: spec.title,
+            description: spec.description,
+            role: spec.role,
+            route: spec.route,
+            model_override: spec.model_override,
+            depends_on: spec.depends_on,
+            verification_criteria: spec.verification_criteria,
+            system_prompt: spec.system_prompt,
+            working_dir: spec.working_dir,
+            use_worktree: spec.use_worktree,
+            priority: spec.priority,
+            status: TaskStatus::Pending,
+            attempts: 0,
+            revisions: 0,
+            assigned_provider: None,
+            assigned_model: None,
+            session_id: None,
+            output: None,
+            critic_feedback: None,
+            error: None,
+            usage: UsageStats::default(),
+            created_at: Utc::now(),
+            started_at: None,
+            completed_at: None,
+        }
+    }
+}
+
+/// Record of an individual model/CLI invocation (including retries, critic reviews, planning, synthesis).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentRun {
+    pub id: String,
+    pub mission_id: String,
+    pub task_id: Option<String>,
+    pub agent_name: String,
+    pub phase: String,
+    pub route: String,
+    pub provider: String,
+    pub model: String,
+    pub session_id: Option<String>,
+    pub status: String,
+    pub duration_ms: u64,
+    pub usage: UsageStats,
+    pub output_preview: Option<String>,
+    pub error: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Shared key-value entry on a mission's Blackboard.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlackboardEntry {
+    pub mission_id: String,
+    pub key: String,
+    pub value: Value,
+    pub author: String,
+    pub version: u64,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Agent-to-agent message on a mission's shared message bus.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentMessage {
+    pub id: String,
+    pub mission_id: String,
+    pub sender: String,
+    pub recipient: String, // "*" for broadcast to entire legion
+    pub topic: String,
+    pub content: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Real-time telemetry event streamed over SSE, WebSocket, and CLI live view.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwarmEvent {
+    pub id: String,
+    pub mission_id: String,
+    pub task_id: Option<String>,
+    pub agent: Option<String>,
+    pub kind: SwarmEventKind,
+    pub message: String,
+    #[serde(default)]
+    pub data: Value,
+    pub timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwarmEventKind {
+    MissionCreated,
+    MissionStatusChanged,
+    PlanCreated,
+    TaskQueued,
+    TaskStarted,
+    TaskSpawned,
+    AgentLog,
+    AgentChunk,
+    AgentToolUse,
+    TaskCompleted,
+    TaskFailed,
+    TaskRevisionRequested,
+    CriticVerdict,
+    BlackboardUpdated,
+    AgentMessage,
+    ProviderFallback,
+    MissionCompleted,
+    MissionFailed,
+    MissionCancelled,
+    BoardCreated,
+    BoardAgentEnlisted,
+    BoardAgentStateChanged,
+    BoardMessagePosted,
+    BoardStatusChanged,
+}
+
+impl SwarmEvent {
+    pub fn new(
+        mission_id: impl Into<String>,
+        kind: SwarmEventKind,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            mission_id: mission_id.into(),
+            task_id: None,
+            agent: None,
+            kind,
+            message: message.into(),
+            data: Value::Null,
+            timestamp: Utc::now(),
+        }
+    }
+
+    pub fn with_task(mut self, task_id: impl Into<String>) -> Self {
+        self.task_id = Some(task_id.into());
+        self
+    }
+
+    pub fn with_agent(mut self, agent: impl Into<String>) -> Self {
+        self.agent = Some(agent.into());
+        self
+    }
+
+    pub fn with_data(mut self, data: Value) -> Self {
+        self.data = data;
+        self
+    }
+}
+
+/// Full mission snapshot returned by `GET /api/v1/missions/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MissionDetail {
+    pub mission: Mission,
+    pub tasks: Vec<TaskNode>,
+    pub runs: Vec<AgentRun>,
+    pub blackboard: Vec<BlackboardEntry>,
+    pub messages: Vec<AgentMessage>,
+}
+
+/// Structured output emitted by the Commander during Legion planning.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MissionPlan {
+    #[serde(default)]
+    pub strategy: String,
+    pub tasks: Vec<TaskNodeSpec>,
+}
+
+/// Structured verdict emitted by the Tribune / Critic verifier.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CriticVerdict {
+    pub approved: bool,
+    #[serde(default)]
+    pub score: f64,
+    #[serde(default)]
+    pub feedback: String,
+    #[serde(default)]
+    pub required_changes: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Agent Swarm x Message Board Domain Models
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardStatus {
+    #[default]
+    Active,
+    Paused,
+    Stopped,
+}
+
+impl BoardStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Paused => "paused",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "active" => Self::Active,
+            "paused" => Self::Paused,
+            "stopped" => Self::Stopped,
+            _ => Self::Active,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardAgentState {
+    #[default]
+    Waiting,
+    Working,
+    Paused,
+    Stopped,
+}
+
+impl BoardAgentState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Working => "working",
+            Self::Paused => "paused",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "waiting" => Self::Waiting,
+            "working" => Self::Working,
+            "paused" => Self::Paused,
+            "stopped" => Self::Stopped,
+            _ => Self::Waiting,
+        }
+    }
+}
+
+/// Persistent Swarm Message Board (chat room where persistent agents wake on `@mention`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwarmBoard {
+    pub id: String,
+    pub name: String,
+    pub department: String,
+    pub goal: String,
+    pub working_dir: Option<String>,
+    pub status: BoardStatus,
+    pub max_concurrency: usize,
+    pub max_messages: u64,
+    pub max_hops: u32,
+    pub max_budget_usd: f64,
+    pub message_count: u64,
+    pub usage: UsageStats,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Persistent named agent sitting on a Swarm Message Board.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardAgent {
+    pub id: String,
+    pub board_id: String,
+    pub handle: String,
+    pub role: String,
+    pub department: String,
+    pub route: String,
+    pub model_override: Option<String>,
+    pub system_prompt: Option<String>,
+    pub working_dir: Option<String>,
+    pub use_worktree: Option<bool>,
+    pub state: BoardAgentState,
+    pub session_id: Option<String>,
+    pub last_provider: Option<String>,
+    pub last_model: Option<String>,
+    pub last_seen_seq: u64,
+    pub messages_sent: u64,
+    pub messages_received: u64,
+    pub usage: UsageStats,
+    pub created_at: DateTime<Utc>,
+    pub last_active_at: Option<DateTime<Utc>>,
+}
+
+/// Durable message posted to a Swarm Message Board (by a human, external integration, or an agent).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardMessage {
+    pub id: String,
+    pub board_id: String,
+    pub seq: u64,
+    pub sender: String,
+    pub sender_kind: String, // "human" | "agent" | "system" | "slack"
+    pub mentions: Vec<String>,
+    pub content: String,
+    pub hop_depth: u32,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub duration_ms: u64,
+    pub usage: UsageStats,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnlistAgentRequest {
+    pub handle: String,
+    #[serde(default = "default_worker_role")]
+    pub role: String,
+    #[serde(default)]
+    pub department: Option<String>,
+    /// Route or CLI provider (e.g. "codex-cli", "claude-cli", "agy-cli", "muse-cli", "hermes-cli", "mock").
+    #[serde(default = "default_legionnaire_route")]
+    pub route: String,
+    #[serde(default)]
+    pub model_override: Option<String>,
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    #[serde(default)]
+    pub use_worktree: Option<bool>,
+    /// Optional opening assignment brief automatically posted as `@handle <brief>`.
+    #[serde(default)]
+    pub initial_brief: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateBoardRequest {
+    pub name: String,
+    #[serde(default = "default_department")]
+    pub department: String,
+    #[serde(default)]
+    pub goal: String,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    #[serde(default)]
+    pub max_concurrency: Option<usize>,
+    #[serde(default)]
+    pub max_messages: Option<u64>,
+    #[serde(default)]
+    pub max_hops: Option<u32>,
+    #[serde(default)]
+    pub max_budget_usd: Option<f64>,
+    #[serde(default)]
+    pub agents: Vec<EnlistAgentRequest>,
+    /// Optional opening message posted to the board immediately after enlisting agents.
+    #[serde(default)]
+    pub initial_message: Option<String>,
+}
+
+fn default_department() -> String {
+    "EPD".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostBoardMessageRequest {
+    #[serde(default = "default_human_sender")]
+    pub sender: String,
+    #[serde(default = "default_human_kind")]
+    pub sender_kind: String,
+    pub content: String,
+}
+
+fn default_human_sender() -> String {
+    "human".to_string()
+}
+
+fn default_human_kind() -> String {
+    "human".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardDetail {
+    pub board: SwarmBoard,
+    pub agents: Vec<BoardAgent>,
+    pub messages: Vec<BoardMessage>,
+}
+
+/// Communication graph snapshot (designed for Replit-style force/bubble swarm visualizations).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SwarmGraph {
+    pub boards: Vec<GraphBoardNode>,
+    pub agents: Vec<GraphAgentNode>,
+    pub edges: Vec<GraphEdge>,
+    pub departments: Vec<DepartmentSummary>,
+    pub totals: GraphTotals,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphBoardNode {
+    pub id: String,
+    pub name: String,
+    pub department: String,
+    pub status: BoardStatus,
+    pub agent_count: usize,
+    pub working_agents: usize,
+    pub message_count: u64,
+    pub cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphAgentNode {
+    pub id: String,
+    pub board_id: String,
+    pub handle: String,
+    pub role: String,
+    pub department: String,
+    pub route: String,
+    pub provider: Option<String>,
+    pub state: BoardAgentState,
+    pub messages_sent: u64,
+    pub messages_received: u64,
+    pub cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphEdge {
+    pub board_id: String,
+    pub source: String,
+    pub target: String,
+    pub weight: u64,
+    pub last_message_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DepartmentSummary {
+    pub department: String,
+    pub board_count: usize,
+    pub agent_count: usize,
+    pub message_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphTotals {
+    pub total_boards: usize,
+    pub total_agents: usize,
+    pub working_agents: usize,
+    pub waiting_agents: usize,
+    pub total_messages: u64,
+    pub total_edges: usize,
+    pub total_cost_usd: f64,
+}

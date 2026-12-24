@@ -2,11 +2,23 @@
 
 Thank you for wanting to help.
 
-## The orchestrator
+## The orchestrator (`backend/`)
 
-Its code is not in this repository yet, so an [issue](https://github.com/piyushbodaa/legatus/issues) is more useful than a pull request right now. The most helpful kind describes a job you would hand to a group of agents, and what goes wrong when you try it today.
+The orchestrator is written in Rust (`Axum`, `Tokio`, `Ratatui`, `rusqlite`).
 
-## The website
+```sh
+cargo test --all-targets
+cargo clippy --all-targets -- -D warnings
+cargo run -- doctor
+```
+
+Before opening a pull request touching `backend/`:
+
+- Ensure `cargo clippy --all-targets -- -D warnings` passes with zero warnings.
+- Ensure `cargo test --all-targets` passes cleanly.
+- Keep CLI drivers strictly compliant with each CLI's documented headless interface (no token extraction or binary patching).
+
+## The website (`Legatus.piyushbodaa.com/`)
 
 ```sh
 cd Legatus.piyushbodaa.com

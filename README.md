@@ -4,16 +4,35 @@
 
 **Command your army of AI agents.**
 
-Legatus is an open-source orchestrator for AI agents. You give one order. It splits the work between Claude Code, Codex and the other agents you already use, then brings back one report.
+Legatus is an open-source Rust CLI orchestrator for AI agents. You give one order. It splits the work between Claude Code, Codex, Grok Build and the other agents you already use, then brings back one report.
 
 **[legatus.piyushbodaa.com](https://legatus.piyushbodaa.com)**
 
-> [!NOTE]
-> Legatus is in development, and there is nothing to install yet. This repository holds the website for now. The orchestrator is being written in Rust and will join it here. Watch the repository to hear about the first release.
+## Install & Run
+
+Requires Rust 1.85+ (Cargo). Legatus uses the AI agent CLIs already installed and signed in on your machine.
+
+```sh
+cargo install --git https://github.com/piyushbodaa/legatus
+legatus
+```
+
+Running `legatus` opens the full-screen GrokNight terminal UI with a live message board, agent dashboard, and Unicode Braille swarm graph:
+
+```sh
+legatus                 # open the full-screen terminal UI
+legatus ui --demo       # preview a 3-department offline swarm & galaxy graph ($0)
+legatus doctor          # inspect installed CLIs, API keys, and active routes
+legatus board create "Core Product" --department EPD \
+  --agents "grok:grok-cli,codex:codex-cli,claude:claude-cli,agy:agy-cli,muse:muse-cli,hermes:hermes-cli" \
+  --message "@agy plan the work and hand off to @grok, @codex, and @claude" --wait
+legatus run "Audit this repository for concurrency bugs" --worker cli-legion --critic
+legatus serve           # start the REST + SSE + WebSocket API on 127.0.0.1:7700
+```
 
 ## The idea
 
-A legatus led a Roman legion on the emperor's behalf. Nobody can brief 5,120 soldiers one at a time, so the order travelled down a chain. One AI agent can only keep so much in mind, so Legatus is designed around the same chain.
+A legatus led a Roman legion on the emperor's behalf. Nobody can brief 5,120 soldiers one at a time, so the order travelled down a chain. One AI agent can only keep so much in mind, so Legatus is built around the same chain.
 
 | In the legion | In Legatus |
 | --- | --- |
@@ -27,22 +46,36 @@ A legatus led a Roman legion on the emperor's behalf. Nobody can brief 5,120 sol
 
 Two more ideas come from the same place:
 
-- **When one fails, the next steps in.** Early legions fought in three lines, and each line took over when the one in front was worn down. Agents crash, stall, and hit their limits. When one does, Legatus tries again, then hands the job to the next agent on your list.
-- **Know where everyone is.** Around the AD 90s, a cohort at Vindolanda wrote its strength on a thin sheet of wood: how many were away, unfit, and ready. Legatus should show you that page at any moment, with what it has all cost so far.
+- **When one fails, the next steps in.** Early legions fought in three lines, and each line took over when the one in front was worn down. Agents crash, stall, and hit their limits. When one does, Legatus tries again, trips its circuit breaker, and hands the job to the next agent on your list.
+- **Know where everyone is.** Around the AD 90s, a cohort at Vindolanda wrote its strength on a thin sheet of wood: how many were away, unfit, and ready. Legatus shows you that page at any moment in your terminal, with what it has all cost so far.
 
-It is being built to work with:
+Works with:
 
-- **Coding agents:** Claude Code, Codex, Antigravity, Muse Code, and Hermes Agent
+- **Coding agent CLIs:** Claude Code (`claude`), Codex (`codex`), Grok Build (`grok`), Antigravity (`agy`), Muse Code (`muse`), and Hermes Agent (`hermes`)
 - **Models through an API:** OpenAI, Anthropic, Gemini, and OpenRouter
-- **Models on your own machine:** Ollama
+- **Models on your own machine:** Ollama (plus a built-in zero-cost `mock` simulator for testing large swarms)
 
 ## What is here
 
 | Folder | Contents |
 | --- | --- |
-| [`Legatus.piyushbodaa.com`](Legatus.piyushbodaa.com) | The website |
+| [`backend`](backend) | The Legatus Rust orchestrator, 6-CLI drivers, Message Board actor engine, GrokNight Ratatui TUI, and Axum REST/SSE/WebSocket server |
+| [`Legatus.piyushbodaa.com`](Legatus.piyushbodaa.com) | The website at [legatus.piyushbodaa.com](https://legatus.piyushbodaa.com) |
 
-## Run the website
+## Run from source
+
+### Orchestrator CLI & Server
+
+```sh
+cd backend
+cargo test --all-targets
+cargo install --path . --force
+legatus
+```
+
+See [`backend/README.md`](backend/README.md) and [`backend/legatus.example.toml`](backend/legatus.example.toml) for configuration, routing pools, and REST/WebSocket API documentation.
+
+### Website
 
 You need Node 22.23.4 or newer.
 
@@ -58,7 +91,7 @@ It is a static [Astro](https://astro.build) site. All 5,120 soldiers are drawn b
 | --- | --- |
 | `src/legion/` | The engine: soldiers, formations, camera and shaders |
 | `src/stage/` | Connects the legion to scrolling and to the orders visitors type |
-| `src/components/` | The words |
+| `src/components/` | The words and interactive CLI preview |
 | `type/` | The scripts that draw the headline typeface and the logo |
 
 To add a formation, write a function in `src/legion/formations.ts` that says where everyone stands, then give it a name in `src/stage/orders.ts`.

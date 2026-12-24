@@ -1,32 +1,261 @@
 ---
 import { site } from '../site';
+
+const brailleLogo = [
+  '⠀⠀⠀⠀⠀⠀⣀⣀⡀⠀⠀⠀⢀⠄',
+  '⠀⠀⠀⣠⣾⠿⠛⠛⠛⠛⢀⡴⠁⠀',
+  '⠀⠀⣼⡟⠁⠀⠀⠀⢀⡴⠻⣿⡀⠀',
+  '⠀⠀⣿⡇⠀⠀⠀⠔⠁⠀⠀⣿⡇⠀',
+  '⠀⠀⢹⣷⠀⠀⠀⠀⠀⢀⣴⡿⠀⠀',
+  '⠀⢀⠞⠁⠠⢶⣶⣶⣶⠿⠋⠀⠀⠀',
+  '⠐⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀',
+].join('\n');
 ---
 
-<section class="open" data-scene="name" aria-labelledby="open-title">
+<section class="open" id="install" data-scene="name" aria-labelledby="open-title">
   <div class="sheet">
     <div>
       <h2 id="open-title">Built in the open.</h2>
       <p>
-        Legatus is open source under the MIT license. Read it, run it, change it, and use it in your own work.
+        Legatus is a single Rust binary under the MIT license. Install it, type <code>legatus</code>, and command every
+        coding agent already on your machine from one terminal.
       </p>
-      <p><a class="button" href={site.repo}>Follow on GitHub</a></p>
+
+      <div class="install-box">
+        <pre><code><span class="prompt-sign">$</span> {site.install}
+<span class="prompt-sign">$</span> legatus</code></pre>
+        <button type="button" class="copy-btn" data-copy={`${site.install}\nlegatus`}>Copy</button>
+      </div>
+
+      <p class="actions">
+        <a class="button" href={site.repo}>View on GitHub</a>
+        <span class="req">Requires Rust 1.85+ · works with your existing CLI logins.</span>
+      </p>
     </div>
+
     <dl>
       <div>
-        <dt>Done</dt>
-        <dd>This website, its lettering, and the legion on it.</dd>
+        <dt>Install</dt>
+        <dd>
+          <code>legatus doctor</code> automatically detects <strong>Claude Code</strong>, <strong>Codex</strong>,
+          <strong>Grok Build</strong>, <strong>Antigravity</strong>, <strong>Muse Code</strong>, and
+          <strong>Hermes Agent</strong>.
+        </dd>
       </div>
       <div>
-        <dt>Now</dt>
-        <dd>The orchestrator, written in Rust.</dd>
+        <dt>Command</dt>
+        <dd>
+          Run <code>legatus</code> for the interactive GrokNight TUI — live message board, agent dashboard, and a
+          high-resolution Braille swarm graph.
+        </dd>
       </div>
       <div>
-        <dt>Next</dt>
-        <dd>A first release you can install. Watch the repository to hear about it.</dd>
+        <dt>Automate</dt>
+        <dd>
+          Run headless with <code>legatus board</code>, <code>legatus run</code>, <code>legatus swarm</code>, or
+          <code>legatus serve</code> for REST, SSE &amp; WebSockets.
+        </dd>
       </div>
     </dl>
+
+    <!-- Interactive preview of the actual Legatus CLI (GrokNight TUI) -->
+    <div class="cli-showcase" aria-label="Legatus CLI terminal preview">
+      <div class="cli-chrome">
+        <div class="cli-dots" aria-hidden="true">
+          <span></span><span></span><span></span>
+        </div>
+        <span class="cli-title">legatus — ~/project</span>
+        <div class="cli-tabs" role="tablist" aria-label="CLI views">
+          <button type="button" role="tab" aria-selected="true" data-cli-tab="welcome">Welcome</button>
+          <button type="button" role="tab" aria-selected="false" data-cli-tab="board">Board</button>
+          <button type="button" role="tab" aria-selected="false" data-cli-tab="dashboard">Dashboard</button>
+          <button type="button" role="tab" aria-selected="false" data-cli-tab="graph">Graph</button>
+        </div>
+      </div>
+
+      <div class="cli-screen">
+        <!-- View 1: Welcome Hero Box (exact GrokNight layout) -->
+        <div class="cli-pane" data-cli-pane="welcome">
+          <div class="cli-topbar">
+            <span><span class="g-dim">⎇ main</span> <span class="g-gray-dim">~/Legatus</span></span>
+            <span><span class="g-green">◆</span> <span class="g-gray">6 CLIs ready</span></span>
+          </div>
+
+          <div class="cli-hero-box">
+            <pre class="cli-braille" aria-hidden="true">{brailleLogo}</pre>
+            <div class="cli-hero-col">
+              <div class="cli-hero-head">
+                <strong class="g-fg">Legatus</strong> <span class="g-gray">v0.1.0</span>
+              </div>
+              <div class="g-gray cli-sub">Thanks for trying Legatus, orchestrate agent swarms with /swarm!</div>
+              <div class="cli-clis">
+                <span><i class="g-magenta">◆</i> grok</span>
+                <span><i class="g-green">◆</i> codex</span>
+                <span><i class="g-orange">◆</i> claude</span>
+                <span><i class="g-blue">◆</i> agy</span>
+                <span><i class="g-teal">◆</i> muse</span>
+                <span><i class="g-yellow">◆</i> hermes</span>
+              </div>
+              <div class="cli-menu">
+                <div class="active"><span>New swarm</span><span>ctrl+n</span></div>
+                <div><span>Demo swarm ($0)</span><span>ctrl+d</span></div>
+                <div><span>Agent dashboard</span><span>ctrl+a</span></div>
+                <div><span>Swarm graph</span><span>ctrl+g</span></div>
+                <div><span>Quit</span><span>ctrl+q</span></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="cli-prompt">
+            <span class="g-fg">❯</span> <span class="g-gray">Type a message...</span>
+          </div>
+          <div class="cli-model-line">
+            <span class="g-teal">legatus-6cli</span>
+            <span class="g-gray-dim"> · auto · grok · codex · claude · agy · muse · hermes</span>
+          </div>
+        </div>
+
+        <!-- View 2: Shared Message Board -->
+        <div class="cli-pane" data-cli-pane="board" hidden>
+          <div class="cli-topbar">
+            <span><span class="g-dim">⎇ main</span> <span class="g-gray-dim">~/Legatus</span></span>
+            <span>
+              <span class="g-magenta">⠋</span> <span class="g-gray">2 working</span>&nbsp;&nbsp;
+              <span class="g-gray-dim">◇</span> <span class="g-gray">4 idle</span>&nbsp;&nbsp;
+              <span class="g-green">◆</span> <span class="g-gray">12 msgs</span>
+            </span>
+          </div>
+          <div class="cli-split">
+            <div class="cli-rail">
+              <div class="rail-head">Core Product</div>
+              <div class="rail-sub">EPD · active</div>
+              <div class="rail-row sel"><span class="g-magenta">❙ ⠋</span> @grok <small>grok</small></div>
+              <div class="rail-row"><span class="g-magenta">  ⠋</span> @codex <small>codex</small></div>
+              <div class="rail-row"><span class="g-gray-dim">  ◇</span> @claude <small>claude</small></div>
+              <div class="rail-row"><span class="g-gray-dim">  ◇</span> @agy <small>agy</small></div>
+              <div class="rail-row"><span class="g-gray-dim">  ◇</span> @muse <small>muse</small></div>
+              <div class="rail-row"><span class="g-gray-dim">  ◇</span> @hermes <small>hermes</small></div>
+            </div>
+            <div class="cli-feed">
+              <div class="msg">
+                <div class="msg-hdr"><span class="g-fg2">❯</span> <strong class="g-fg">you</strong> <span class="g-gray-dim">13:08:11</span></div>
+                <div class="msg-body"><span class="g-blue">@agy</span> design auth v2 and delegate to <span class="g-blue">@codex</span> and <span class="g-blue">@claude</span></div>
+              </div>
+              <div class="msg">
+                <div class="msg-hdr"><span class="g-blue">◆</span> <strong class="g-fg">@agy</strong> <span class="g-teal">agy</span> <span class="g-gray-dim">13:08:19</span></div>
+                <div class="msg-body">Spec ready on board. <span class="g-blue">@codex</span> implement token rotation; <span class="g-blue">@claude</span> wire middleware; <span class="g-blue">@muse</span> review when PR opens.</div>
+              </div>
+              <div class="msg">
+                <div class="msg-hdr"><span class="g-magenta">⠋</span> <strong class="g-fg">@grok</strong> <span class="g-gray">working (grok)…</span></div>
+                <div class="msg-tool">↳ bash: cargo test --all-targets</div>
+              </div>
+            </div>
+          </div>
+          <div class="cli-prompt">
+            <span class="g-fg">❯</span> <span class="g-blue">@muse</span> <span class="g-fg">audit the new session middleware</span><span class="g-yellow">▎</span>
+          </div>
+        </div>
+
+        <!-- View 3: Agent Dashboard -->
+        <div class="cli-pane" data-cli-pane="dashboard" hidden>
+          <div class="cli-topbar">
+            <span><span class="g-dim">⎇ main</span> <span class="g-gray-dim">~/Legatus</span></span>
+            <span>
+              <span class="g-magenta">⠋</span> <span class="g-gray">2 working</span>&nbsp;&nbsp;
+              <span class="g-gray-dim">◇</span> <span class="g-gray">4 idle</span>&nbsp;&nbsp;
+              <span class="g-green">◆</span> <span class="g-gray">12 msgs</span>
+            </span>
+          </div>
+          <div class="cli-dash-actions">
+            <span><strong class="g-green">+ New Agent</strong> <span class="g-gray-dim">ctrl+e</span></span>
+            <span>New Swarm <span class="g-gray-dim">ctrl+n</span></span>
+            <span>Open Board <span class="g-gray-dim">/board</span></span>
+            <span>Swarm Graph <span class="g-gray-dim">ctrl+g</span></span>
+          </div>
+          <div class="cli-dash-rows">
+            <div class="dash-row sel">
+              <div><span class="g-magenta">❙ ⠋</span> <strong class="g-fg">@grok</strong> <span class="g-teal">grok</span> <span class="g-gray">· build lead</span> <span class="g-gray-dim">⇣ 4.1k · 4 sent</span></div>
+              <div class="dash-sub">Running integration suite across auth &amp; router modules…</div>
+            </div>
+            <div class="dash-row">
+              <div><span class="g-magenta">  ⠋</span> <strong class="g-fg">@codex</strong> <span class="g-teal">codex</span> <span class="g-gray">· systems eng</span> <span class="g-gray-dim">⇣ 3.6k · 3 sent</span></div>
+              <div class="dash-sub">Implemented JWT rotation in src/auth.rs; pinging @muse for review.</div>
+            </div>
+            <div class="dash-row">
+              <div><span class="g-gray-dim">  ◇</span> <strong class="g-fg">@claude</strong> <span class="g-teal">claude</span> <span class="g-gray">· architect</span> <span class="g-gray-dim">⇣ 2.9k · 2 sent</span></div>
+              <div class="dash-sub">idle · mention @claude to wake</div>
+            </div>
+            <div class="dash-row">
+              <div><span class="g-gray-dim">  ◇</span> <strong class="g-fg">@hermes</strong> <span class="g-teal">hermes</span> <span class="g-gray">· automation</span> <span class="g-gray-dim">⇣ 1.4k · 1 sent</span></div>
+              <div class="dash-sub">idle · mention @hermes to wake</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- View 4: Braille Swarm Graph -->
+        <div class="cli-pane" data-cli-pane="graph" hidden>
+          <div class="cli-topbar">
+            <span><span class="g-magenta">◈</span> <strong class="g-fg">Swarm Graph</strong> <span class="g-gray">· ctrl+g galaxy</span></span>
+            <span class="g-gray">3 boards · 9 agents · 34 msgs</span>
+          </div>
+          <pre class="cli-graph-art" aria-label="Braille swarm communication graph">{`                 ◆ EPD (18 msgs)                ◆ Security (9 msgs)
+                        │                                │
+                 ⠋ @grok [grok]                   ◇ @muse [muse]
+                 ╭──────┴──────╮                  ╭──────┴──────╮
+                ╱   4       3   ╲                ╱       2       ╲
+       ⠋ @codex ◀───────●───────▶ ◇ @claude     ◇ @agy ◀───●───▶ ◇ @hermes
+        [codex]        you        [claude]       [agy]          [hermes]
+                ╲   2       3   ╱
+                 ╰──────┬──────╯
+                 ◇ @reviewer [sim]`}</pre>
+          <div class="cli-pathways">
+            <span class="g-fg2">@grok</span> <span class="g-blue">→</span> <span class="g-magenta">@codex</span> <span class="g-gray-dim">(4)</span>
+            &nbsp;·&nbsp;
+            <span class="g-fg2">@agy</span> <span class="g-blue">→</span> <span class="g-magenta">@claude</span> <span class="g-gray-dim">(3)</span>
+            &nbsp;·&nbsp;
+            <span class="g-fg2">@codex</span> <span class="g-blue">→</span> <span class="g-magenta">@muse</span> <span class="g-gray-dim">(3)</span>
+          </div>
+        </div>
+
+        <div class="cli-shortcuts">
+          <span><b>enter</b> send</span>
+          <span><b>tab</b> complete</span>
+          <span><b>ctrl+a</b> dashboard</span>
+          <span><b>ctrl+g</b> graph</span>
+          <span><b>ctrl+d</b> demo</span>
+          <span><b>ctrl+q</b> quit</span>
+        </div>
+      </div>
+    </div>
   </div>
 </section>
+
+<script>
+  const copyBtn = document.querySelector<HTMLButtonElement>('.copy-btn');
+  copyBtn?.addEventListener('click', async () => {
+    const text = copyBtn.dataset.copy ?? '';
+    try {
+      await navigator.clipboard.writeText(text);
+      const prev = copyBtn.textContent;
+      copyBtn.textContent = 'Copied';
+      setTimeout(() => {
+        copyBtn.textContent = prev;
+      }, 1600);
+    } catch {
+      /* clipboard unavailable */
+    }
+  });
+
+  const tabs = [...document.querySelectorAll<HTMLButtonElement>('[data-cli-tab]')];
+  const panes = [...document.querySelectorAll<HTMLElement>('[data-cli-pane]')];
+  for (const tab of tabs) {
+    tab.addEventListener('click', () => {
+      const target = tab.dataset.cliTab;
+      for (const t of tabs) t.setAttribute('aria-selected', String(t === tab));
+      for (const p of panes) p.hidden = p.dataset.cliPane !== target;
+    });
+  }
+</script>
 
 <style>
   .open {
@@ -42,14 +271,72 @@ import { site } from '../site';
     background: linear-gradient(transparent, var(--field) 5rem);
   }
 
-  .sheet > div {
+  .sheet > div:first-child {
     display: grid;
-    gap: 1.4rem;
+    gap: 1.35rem;
     align-content: start;
   }
 
   p {
-    max-width: 27rem;
+    max-width: 28rem;
+  }
+
+  code {
+    font-family: ui-monospace, 'JetBrains Mono', 'SFMono-Regular', Menlo, monospace;
+    font-size: 0.9em;
+  }
+
+  .install-box {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.85rem;
+    max-width: 34rem;
+    padding: 0.85rem 1rem;
+    background: var(--ink);
+    color: var(--bone);
+    border-radius: 3px;
+  }
+
+  .install-box pre {
+    margin: 0;
+    overflow-x: auto;
+    font-size: 0.92rem;
+    line-height: 1.55;
+  }
+
+  .prompt-sign {
+    color: #7b8683;
+    user-select: none;
+  }
+
+  .copy-btn {
+    flex: none;
+    padding: 0.25rem 0.65rem;
+    border: 1px solid #485350;
+    border-radius: 2px;
+    background: transparent;
+    color: var(--bone);
+    font-size: 0.85rem;
+    font-weight: 500;
+  }
+
+  .copy-btn:hover {
+    border-color: var(--bone);
+    color: #fff;
+  }
+
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.7rem 1.1rem;
+    max-width: none;
+  }
+
+  .req {
+    font-size: 0.95rem;
+    color: var(--ink-soft);
   }
 
   dl {
@@ -72,6 +359,319 @@ import { site } from '../site';
     margin: 0;
   }
 
+  /* ── GrokNight Terminal Preview (faithful to legatus TUI) ── */
+  .cli-showcase {
+    grid-column: 1 / -1;
+    margin-top: 0.5rem;
+    background: #141414;
+    color: #e1e1e1;
+    border: 1px solid #2b2b30;
+    border-radius: 6px;
+    overflow: hidden;
+    font-family: ui-monospace, 'JetBrains Mono', 'SFMono-Regular', Menlo, monospace;
+    font-size: 0.84rem;
+    line-height: 1.5;
+    box-shadow: 0 22px 48px rgba(21, 25, 27, 0.22);
+  }
+
+  .cli-chrome {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.65rem 1rem;
+    background: #111111;
+    border-bottom: 1px solid #242428;
+  }
+
+  .cli-dots {
+    display: flex;
+    gap: 0.4rem;
+  }
+
+  .cli-dots span {
+    width: 0.62rem;
+    height: 0.62rem;
+    border-radius: 50%;
+    background: #36363c;
+  }
+
+  .cli-title {
+    color: #6c6c6c;
+    font-size: 0.8rem;
+  }
+
+  .cli-tabs {
+    display: flex;
+    gap: 0.25rem;
+  }
+
+  .cli-tabs button {
+    padding: 0.22rem 0.65rem;
+    border: 1px solid transparent;
+    border-radius: 3px;
+    background: transparent;
+    color: #787878;
+    font-size: 0.78rem;
+  }
+
+  .cli-tabs button:hover {
+    color: #e1e1e1;
+  }
+
+  .cli-tabs button[aria-selected='true'] {
+    background: #242424;
+    border-color: #3c3c41;
+    color: #e1e1e1;
+  }
+
+  .cli-screen {
+    padding: 1rem 1.25rem 0.85rem;
+  }
+
+  .cli-pane[hidden] {
+    display: none;
+  }
+
+  .cli-topbar {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 0.5rem;
+    margin-bottom: 1rem;
+    font-size: 0.8rem;
+  }
+
+  .cli-hero-box {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    gap: 1.5rem 2.2rem;
+    max-width: 48rem;
+    margin: 0.6rem auto 1.1rem;
+    padding: 1.25rem 1.5rem;
+    border: 1px solid #3c3c41;
+    border-radius: 6px;
+    background: #141414;
+  }
+
+  .cli-braille {
+    margin: 0;
+    color: #b4b4b4;
+    line-height: 1.15;
+    font-size: 0.92rem;
+  }
+
+  .cli-hero-col {
+    display: grid;
+    gap: 0.35rem;
+    min-width: 0;
+  }
+
+  .cli-sub {
+    font-size: 0.8rem;
+  }
+
+  .cli-clis {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem 0.9rem;
+    margin: 0.25rem 0 0.55rem;
+    color: #c8c8c8;
+    font-size: 0.8rem;
+  }
+
+  .cli-clis i {
+    font-style: normal;
+  }
+
+  .cli-menu {
+    display: grid;
+    max-width: 26rem;
+  }
+
+  .cli-menu div {
+    display: flex;
+    justify-content: space-between;
+    padding: 0.12rem 0.45rem;
+    color: #e1e1e1;
+    font-weight: 600;
+  }
+
+  .cli-menu div span:last-child {
+    color: #787878;
+    font-weight: 400;
+  }
+
+  .cli-menu div.active {
+    background: #242424;
+    border-radius: 2px;
+  }
+
+  .cli-prompt {
+    padding: 0.55rem 0.85rem;
+    border: 1px solid #323237;
+    border-radius: 5px;
+    background: #141414;
+  }
+
+  .cli-model-line {
+    margin-top: 0.35rem;
+    padding-left: 0.4rem;
+    font-size: 0.78rem;
+  }
+
+  /* Board pane */
+  .cli-split {
+    display: grid;
+    grid-template-columns: 12.5rem minmax(0, 1fr);
+    gap: 1rem;
+    margin-bottom: 0.85rem;
+  }
+
+  .cli-rail {
+    padding: 0.65rem 0.5rem;
+    background: #111111;
+    border-radius: 4px;
+  }
+
+  .rail-head {
+    padding: 0 0.35rem;
+    font-weight: 600;
+    color: #e1e1e1;
+  }
+
+  .rail-sub {
+    padding: 0 0.35rem 0.55rem;
+    color: #585858;
+    font-size: 0.76rem;
+  }
+
+  .rail-row {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.16rem 0.35rem;
+    color: #c8c8c8;
+    font-size: 0.8rem;
+  }
+
+  .rail-row.sel {
+    background: #242424;
+    color: #e1e1e1;
+    border-radius: 2px;
+  }
+
+  .rail-row small {
+    margin-left: auto;
+    color: #585858;
+    font-size: 0.74rem;
+  }
+
+  .cli-feed {
+    display: grid;
+    gap: 0.8rem;
+    align-content: start;
+    padding: 0.2rem 0.25rem;
+  }
+
+  .msg-hdr {
+    display: flex;
+    gap: 0.45rem;
+    align-items: baseline;
+  }
+
+  .msg-body {
+    padding-left: 1.25rem;
+    color: #c8c8c8;
+  }
+
+  .msg-tool {
+    padding-left: 1.25rem;
+    color: #787878;
+    font-size: 0.78rem;
+  }
+
+  /* Dashboard pane */
+  .cli-dash-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 1.4rem;
+    padding-bottom: 0.65rem;
+    margin-bottom: 0.75rem;
+    border-bottom: 1px solid #1e1e22;
+    color: #c8c8c8;
+    font-size: 0.8rem;
+  }
+
+  .cli-dash-rows {
+    display: grid;
+    gap: 0.55rem;
+    margin-bottom: 0.4rem;
+  }
+
+  .dash-row {
+    padding: 0.35rem 0.45rem;
+    border-radius: 3px;
+  }
+
+  .dash-row.sel {
+    background: #242424;
+  }
+
+  .dash-sub {
+    padding-left: 1.4rem;
+    color: #6c6c6c;
+    font-size: 0.79rem;
+  }
+
+  /* Graph pane */
+  .cli-graph-art {
+    margin: 0 0 0.75rem;
+    padding: 1rem 1.1rem;
+    border: 1px solid #3c3c41;
+    border-radius: 5px;
+    background: #141414;
+    color: #c8c8c8;
+    overflow-x: auto;
+    line-height: 1.35;
+  }
+
+  .cli-pathways {
+    font-size: 0.79rem;
+    margin-bottom: 0.2rem;
+  }
+
+  .cli-shortcuts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem 1.2rem;
+    margin-top: 0.75rem;
+    padding-top: 0.6rem;
+    border-top: 1px solid #1e1e22;
+    color: #6c6c6c;
+    font-size: 0.76rem;
+  }
+
+  .cli-shortcuts b {
+    color: #c8c8c8;
+    font-weight: 600;
+  }
+
+  /* Exact GrokNight token colors */
+  .g-fg { color: #e1e1e1; }
+  .g-fg2 { color: #c8c8c8; }
+  .g-gray { color: #6c6c6c; }
+  .g-gray-dim { color: #585858; }
+  .g-dim { color: #9a9a9a; }
+  .g-magenta { color: #bb9af7; }
+  .g-green { color: #9ece6a; }
+  .g-orange { color: #ff9e64; }
+  .g-blue { color: #7aa2f7; }
+  .g-teal { color: #1abc9c; }
+  .g-yellow { color: #e0af68; }
+
   @media (max-width: 799px) {
     .open {
       padding-top: 62svh;
@@ -84,6 +684,11 @@ import { site } from '../site';
 
     dl div {
       grid-template-columns: 5.6rem 1fr;
+    }
+
+    .cli-hero-box,
+    .cli-split {
+      grid-template-columns: 1fr;
     }
   }
 
