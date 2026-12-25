@@ -1,191 +1,130 @@
-# Legatus Model & Swarm Orchestrator Configuration
-# Copy to `legatus.toml` or pass `--config path/to/legatus.toml`.
-# Environment variables (OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY,
-# OPENROUTER_API_KEY, OLLAMA_HOST) are also auto-detected at startup,
-# along with installed CLIs (`claude`, `codex`).
+# Settings for Legatus.
+#
+# Legatus works without this file. What is written here is what it does anyway, so keep
+# only the sections you want to change. One thing to know: the [providers] and the [routes]
+# are each taken as a whole. If you list one provider, the others no longer exist.
+#
+# Legatus reads ./legatus.toml, or else ~/.config/legatus/legatus.toml. On a Mac the second
+# one is ~/Library/Application Support/legatus/legatus.toml. `--config` names another file.
 
-[server]
-host = "127.0.0.1"
-port = 7700
-cors_origins = ["*"]
 
-[storage]
-database_path = "./data/legatus.db"
+# How orders are carried out
 
 [orchestrator]
-# Maximum number of concurrent agents executing across the entire legion
-max_global_concurrency = 32
-# Default per-mission concurrency cap
-default_mission_concurrency = 8
-# Default per-agent execution timeout in seconds
-default_task_timeout_secs = 600
-# Maximum automatic critic revision loops per task
-default_max_revisions = 1
-# Default mission budget cap in USD (0 = unlimited)
-default_max_budget_usd = 0.0
+max_global_concurrency = 32       # agents at work at the same time, in all campaigns
+default_mission_concurrency = 8   # the same, in one campaign
+default_task_timeout_secs = 600   # an agent that takes longer is stopped
+default_max_revisions = 1         # how often the tribune may send a piece of work back
+default_max_budget_usd = 0.0      # recall a campaign that costs more. 0 is no limit
 
+# A provider that fails this often in a row is left alone for a while.
 [circuit_breaker]
 failure_threshold = 3
 cooldown_secs = 30
 half_open_max_probes = 1
 
-# ---------------------------------------------------------------------------
-# Role / Tier Routes
-# Each route defines an ordered strategy across one or more registered
-# backends. `load_balance` can be: "priority", "round_robin", or "least_busy".
-# ---------------------------------------------------------------------------
+# All campaigns are kept in one file, by default ~/.local/share/legatus/legatus.db.
+# [storage]
+# database_path = "/another/place/legatus.db"
 
-[routes.commander]
-description = "Strategic planner & final synthesizer (high reasoning)"
-load_balance = "priority"
-targets = ["claude-cli-opus", "codex-cli-high", "agy-cli", "muse-cli", "hermes-cli", "anthropic", "openai", "gemini", "ollama", "mock"]
-max_retries = 2
+# For `legatus serve`.
+[server]
+host = "127.0.0.1"
+port = 7700
 
-[routes.centurion]
-description = "Cohort lead / complex specialist worker"
-load_balance = "least_busy"
-targets = ["claude-cli", "codex-cli", "agy-cli", "muse-cli", "hermes-cli", "anthropic", "openai", "openrouter", "gemini", "ollama", "mock"]
-max_retries = 2
 
-[routes.legionnaire]
-description = "High-throughput parallel swarm worker balancing across Codex, Claude Code, Antigravity, Muse Code, and Hermes CLIs"
-load_balance = "round_robin"
-targets = ["codex-cli", "claude-cli", "agy-cli", "muse-cli", "hermes-cli", "openai", "anthropic", "openrouter", "gemini", "ollama", "mock"]
-max_retries = 2
-
-[routes.cli-legion]
-description = "Pure 6-CLI swarm pool across Grok Build, Codex, Claude Code, Antigravity, Muse Code, and Hermes"
-load_balance = "round_robin"
-targets = ["grok-cli", "codex-cli", "claude-cli", "agy-cli", "muse-cli", "hermes-cli"]
-max_retries = 2
-
-[routes.critic]
-description = "Independent verification & quality review agent"
-load_balance = "priority"
-targets = ["codex-cli-high", "claude-cli", "openai", "anthropic", "gemini", "mock"]
-max_retries = 1
-
-[routes.mock]
-description = "Offline zero-cost simulation route for testing large swarms"
-load_balance = "round_robin"
-targets = ["mock"]
-max_retries = 0
-
-# ---------------------------------------------------------------------------
-# Backend Definitions
-# Built-in kinds:
-#   - claude_cli  : Claude Code CLI (`claude -p --output-format stream-json`)
-#   - codex_cli   : OpenAI Codex CLI (`codex exec --json -o <tmpfile>`)
-#   - custom_cli  : Any custom CLI binary (opencode, pi, gemini, scripts)
-#   - openai      : OpenAI & OpenAI-compatible APIs (OpenRouter, vLLM, Groq)
-#   - anthropic   : Anthropic Messages API
-#   - gemini      : Google Gemini API
-#   - ollama      : Local Ollama server
-#   - mock        : Fast deterministic simulator
-# ---------------------------------------------------------------------------
-
-[providers.grok-cli]
-kind = "grok_cli"
-enabled = true
-binary = "grok"
-effort = "medium"
-permission_mode = "auto"
-max_concurrency = 6
+# Cohorts
+#
+# Every provider is one way to start an agent. If its name goes on from that of another one
+# of the same kind, as `claude-cli-opus` does from `claude-cli`, both are one cohort, and
+# the longer name is its senior: it plans, reviews and reports while the other one works.
+#
+# Agents run with nobody there to answer their questions. What they may do without asking
+# is decided here, in the terms of each CLI.
 
 [providers.claude-cli]
 kind = "claude_cli"
-enabled = true
 binary = "claude"
 model = "sonnet"
 effort = "medium"
-permission_mode = "auto"
+permission_mode = "auto"          # as in `claude --permission-mode`
 max_concurrency = 6
-use_worktree = false
-no_session_persistence = false
-# Optional: restrict tools or cap per-invocation spend
 # allowed_tools = ["Read", "Edit", "Bash", "Grep", "Glob"]
-# max_budget_usd = 2.0
+# max_budget_usd = 2.0            # for each time it is started
 
 [providers.claude-cli-opus]
 kind = "claude_cli"
-enabled = true
 binary = "claude"
 model = "opus"
 effort = "high"
 permission_mode = "auto"
 max_concurrency = 3
-use_worktree = false
 
 [providers.codex-cli]
 kind = "codex_cli"
-enabled = true
 binary = "codex"
-# Leave model unset to inherit your ~/.codex/config.toml default
-effort = "medium"
-sandbox = "workspace-write"
-skip_git_repo_check = true
-ephemeral = false
+effort = "medium"                 # without a `model`, the one in ~/.codex/config.toml is used
+sandbox = "workspace-write"       # as in `codex exec --sandbox`
 max_concurrency = 6
-use_worktree = false
 
 [providers.codex-cli-high]
 kind = "codex_cli"
-enabled = true
 binary = "codex"
 effort = "high"
 sandbox = "workspace-write"
-skip_git_repo_check = true
 max_concurrency = 3
+
+[providers.grok-cli]
+kind = "grok_cli"
+binary = "grok"
+effort = "medium"
+permission_mode = "auto"          # as in `grok --permission-mode`
+max_concurrency = 6
 
 [providers.agy-cli]
 kind = "agy_cli"
-enabled = true
 binary = "agy"
 effort = "medium"
-agy_mode = "auto"
+agy_mode = "auto"                 # or "accept-edits", or "plan"
 agy_sandbox = false
 dangerously_skip_permissions = false
-no_server = false
 max_concurrency = 6
 
 [providers.muse-cli]
 kind = "muse_cli"
-enabled = true
 binary = "muse"
 cli_provider = "meta"
 effort = "medium"
-approval_mode = "never"
+approval_mode = "never"           # as in `muse exec --approval-mode`
 max_concurrency = 6
 
 [providers.hermes-cli]
 kind = "hermes_cli"
-enabled = true
 binary = "hermes"
 effort = "medium"
 yolo = false
 max_concurrency = 6
 
-[providers.openai]
-kind = "openai"
-enabled = true
-base_url = "https://api.openai.com/v1"
-api_key_env = "OPENAI_API_KEY"
-model = "gpt-4.1"
-max_concurrency = 16
-input_cost_per_million = 2.0
-output_cost_per_million = 8.0
+[providers.opencode-cli]
+kind = "opencode_cli"
+binary = "opencode"
+yolo = false                      # true is `opencode run --auto`
+max_concurrency = 6
 
-[providers.openrouter]
-kind = "openai"
-enabled = true
-base_url = "https://openrouter.ai/api/v1"
-api_key_env = "OPENROUTER_API_KEY"
-model = "anthropic/claude-sonnet-4"
-max_concurrency = 16
+# Any other command that takes a prompt and prints an answer. It gets the prompt on its
+# standard input, or wherever you write {prompt}.
+# [providers.my-agent]
+# kind = "custom_cli"
+# binary = "my-agent"
+# args_template = ["--model", "{model}", "--ask", "{prompt}"]
+# stdin_prompt = false
+
+
+# Models behind an API. They answer, but cannot read files or run commands. They take part
+# when you choose them, and are ready once their key is in the environment.
 
 [providers.anthropic]
 kind = "anthropic"
-enabled = true
 base_url = "https://api.anthropic.com"
 api_key_env = "ANTHROPIC_API_KEY"
 model = "claude-sonnet-4-20250514"
@@ -193,9 +132,17 @@ max_concurrency = 12
 input_cost_per_million = 3.0
 output_cost_per_million = 15.0
 
+[providers.openai]
+kind = "openai"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+model = "gpt-4.1"
+max_concurrency = 16
+input_cost_per_million = 2.0
+output_cost_per_million = 8.0
+
 [providers.gemini]
 kind = "gemini"
-enabled = true
 base_url = "https://generativelanguage.googleapis.com"
 api_key_env = "GEMINI_API_KEY"
 model = "gemini-2.5-pro"
@@ -203,6 +150,14 @@ max_concurrency = 16
 input_cost_per_million = 1.25
 output_cost_per_million = 10.0
 
+[providers.openrouter]
+kind = "openai"
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+model = "anthropic/claude-sonnet-4"
+max_concurrency = 16
+
+# Turned on here, or by setting OLLAMA_HOST.
 [providers.ollama]
 kind = "ollama"
 enabled = false
@@ -210,10 +165,55 @@ base_url = "http://127.0.0.1:11434"
 model = "qwen2.5-coder:14b"
 max_concurrency = 4
 
+# Invents its answers. It is only used where you name it.
 [providers.mock]
 kind = "mock"
-enabled = true
 model = "legatus-sim-v1"
 max_concurrency = 128
-# Simulated per-call latency in ms for realistic swarm demos
-simulated_latency_ms = 80
+simulated_latency_ms = 60
+
+
+# Routes
+#
+# A route is a list of providers under one name. The interface and `legatus order` choose
+# cohorts instead. Routes are for plans in a file, for `legatus board` and for the API,
+# which also take `a,b` (in turn) and `a>b` (b steps in when a fails) in place of a name.
+#
+# load_balance is "priority" (the first one that is ready), "round_robin" (in turn) or
+# "least_busy". Whichever it is, the next one steps in when one fails.
+
+[routes.commander]
+description = "Plans the work and writes the report"
+load_balance = "priority"
+targets = ["grok-cli", "claude-cli-opus", "codex-cli-high", "codex-cli", "claude-cli", "agy-cli", "muse-cli", "hermes-cli", "opencode-cli", "anthropic", "openai", "gemini", "openrouter", "ollama"]
+max_retries = 2
+
+[routes.centurion]
+description = "Harder tasks, given to whoever is least busy"
+load_balance = "least_busy"
+targets = ["grok-cli", "codex-cli", "claude-cli", "agy-cli", "muse-cli", "hermes-cli", "opencode-cli", "anthropic", "openai", "gemini", "openrouter", "ollama"]
+max_retries = 2
+
+[routes.legionnaire]
+description = "Tasks shared out in turn"
+load_balance = "round_robin"
+targets = ["grok-cli", "codex-cli", "claude-cli", "agy-cli", "muse-cli", "hermes-cli", "opencode-cli", "anthropic", "openai", "gemini", "openrouter", "ollama"]
+max_retries = 2
+
+[routes.cli-legion]
+description = "Tasks shared out in turn, agent CLIs only"
+load_balance = "round_robin"
+targets = ["grok-cli", "codex-cli", "claude-cli", "agy-cli", "muse-cli", "hermes-cli", "opencode-cli"]
+max_retries = 2
+
+[routes.critic]
+description = "Checks finished work"
+load_balance = "priority"
+targets = ["codex-cli-high", "claude-cli", "grok-cli", "codex-cli", "agy-cli", "muse-cli", "hermes-cli", "opencode-cli", "anthropic", "openai", "gemini", "openrouter", "ollama"]
+max_retries = 1
+
+[routes.mock]
+description = "Simulated, for trying things out"
+load_balance = "priority"
+targets = ["mock"]
+max_retries = 0

@@ -6,10 +6,12 @@ use crate::models::{
     TaskStatus,
 };
 use crate::orchestrator::prompts;
+use crate::providers::tool::ToolKind;
 use crate::providers::{BackendRequest, StreamSignal, StreamSink};
 use crate::router::{BudgetGuard, ModelRouter};
 use crate::store::Store;
 use chrono::Utc;
+use parking_lot::Mutex;
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -109,6 +111,15 @@ struct TaskOutcome {
     spawned: Vec<TaskNodeSpec>,
 }
 
+/// A task as part of a mission. If it does not say who takes it, whoever works on the
+/// mission does.
+pub fn node(mission: &Mission, mut spec: TaskNodeSpec) -> TaskNode {
+    if spec.route.trim().is_empty() {
+        spec.route = mission.worker_route.clone();
+    }
+    TaskNode::from_spec(&mission.id, spec)
+}
+
 /// Executes a mission's DAG concurrently with bounded parallelism, dependency context injection,
 /// live CLI/model streaming telemetry, critic verification loops, and dynamic sub-task spawning.
 pub async fn execute_dag(
@@ -116,13 +127,8 @@ pub async fn execute_dag(
     initial_tasks: Vec<TaskNode>,
     ctx: DagRunContext,
 ) -> Result<Vec<TaskNode>> {
-    let mut tasks: HashMap<String, TaskNode> = initial_tasks
-        .into_iter()
-        .map(|t| (t.key.clone(), t))
-        .collect();
-
-    // Persist initial task states and notify subscribers.
-    for task in tasks.values() {
+    // Persist initial task states and notify subscribers, in the order of the plan.
+    for task in &initial_tasks {
         ctx.store.upsert_task(task)?;
         ctx.events.emit(
             SwarmEvent::new(
@@ -134,12 +140,16 @@ pub async fn execute_dag(
             .with_agent(&task.key)
             .with_data(json!({
                 "key": task.key,
+                "title": task.title,
                 "role": task.role,
                 "route": task.route,
                 "depends_on": task.depends_on,
             })),
         );
     }
+
+    let mut tasks: HashMap<String, TaskNode> =
+        initial_tasks.into_iter().map(|t| (t.key.clone(), t)).collect();
 
     let max_conc = mission.max_concurrency.max(1);
     let mut in_flight: HashSet<String> = HashSet::new();
@@ -162,22 +172,19 @@ pub async fn execute_dag(
             )));
         }
 
-        // 1. Mark tasks whose dependencies failed/skipped as Skipped.
-        let mut skipped_keys = Vec::new();
-        for (key, task) in &tasks {
-            if task.status != TaskStatus::Pending {
-                continue;
-            }
-            let dep_failed = task.depends_on.iter().any(|dep| {
-                tasks
-                    .get(dep)
-                    .is_some_and(|d| matches!(d.status, TaskStatus::Failed | TaskStatus::Skipped | TaskStatus::Cancelled))
-            });
-            if dep_failed {
-                skipped_keys.push(key.clone());
-            }
-        }
-        for key in skipped_keys {
+        // 1. Mark tasks whose dependencies failed/skipped as Skipped, then those that waited
+        // for these, until nobody is left waiting for something that will never come.
+        loop {
+            let gone = |dep: &String| {
+                tasks.get(dep).is_some_and(|d| {
+                    matches!(d.status, TaskStatus::Failed | TaskStatus::Skipped | TaskStatus::Cancelled)
+                })
+            };
+            let skipped = tasks
+                .values()
+                .find(|t| t.status == TaskStatus::Pending && t.depends_on.iter().any(gone))
+                .map(|t| t.key.clone());
+            let Some(key) = skipped else { break };
             if let Some(t) = tasks.get_mut(&key) {
                 t.status = TaskStatus::Skipped;
                 t.error = Some("skipped due to failed upstream dependency".to_string());
@@ -276,7 +283,7 @@ pub async fn execute_dag(
                             if !spec.depends_on.iter().all(|d| tasks.contains_key(d)) {
                                 continue;
                             }
-                            let new_node = TaskNode::from_spec(&mission.id, spec);
+                            let new_node = node(mission, spec);
                             ctx.store.upsert_task(&new_node)?;
                             ctx.events.emit(
                                 SwarmEvent::new(
@@ -346,7 +353,7 @@ async fn run_single_task(
         1
     };
 
-    for cycle in 0..max_cycles {
+    'cycles: for cycle in 0..max_cycles {
         task.attempts += 1;
         if cycle > 0 {
             task.revisions += 1;
@@ -366,7 +373,7 @@ async fn run_single_task(
             revision_feedback.as_deref(),
         );
 
-        let stream_sink = make_stream_sink(ctx.events.clone(), mission.id.clone(), task.id.clone(), task.key.clone());
+        let stream_sink = make_stream_sink(ctx.events.clone(), mission.id.clone(), Some(task.id.clone()), task.key.clone());
 
         let req = BackendRequest {
             agent_name: task.key.clone(),
@@ -377,6 +384,8 @@ async fn run_single_task(
             working_dir: task.working_dir.clone().or_else(|| mission.working_dir.clone()),
             use_worktree: task.use_worktree.or(ctx.default_use_worktree),
             resume_session_id: task.session_id.clone(),
+            resume_provider: task.assigned_provider.clone(),
+            fresh_prompt: None,
             json_schema: None,
             max_tokens: None,
             temperature: None,
@@ -441,9 +450,20 @@ async fn run_single_task(
                 }
 
                 task.output = Some(resp.content.clone());
+                if mission.enable_critic {
+                    ctx.events.emit(
+                        SwarmEvent::new(&mission.id, SwarmEventKind::AgentSaid, resp.content.clone())
+                            .with_task(&task.id)
+                            .with_agent(&task.key)
+                            .with_data(json!({ "for_review": true })),
+                    );
+                }
 
                 // Optional Tribune/Critic verification gate
-                if mission.enable_critic {
+                'review: {
+                    if !mission.enable_critic {
+                        break 'review;
+                    }
                     task.status = TaskStatus::Verifying;
                     let _ = ctx.store.upsert_task(&task);
 
@@ -461,11 +481,18 @@ async fn run_single_task(
                         working_dir: mission.working_dir.clone(),
                         use_worktree: Some(false),
                         resume_session_id: None,
+                        resume_provider: None,
+                        fresh_prompt: None,
                         json_schema: Some(prompts::critic_json_schema()),
                         max_tokens: Some(1024),
                         temperature: Some(0.1),
                         max_budget_usd: None,
-                        stream_sink: None,
+                        stream_sink: Some(make_stream_sink(
+                            ctx.events.clone(),
+                            mission.id.clone(),
+                            Some(task.id.clone()),
+                            format!("tribune:{}", task.key),
+                        )),
                         cancel: ctx.cancel.clone(),
                     };
 
@@ -502,14 +529,23 @@ async fn run_single_task(
                                 created_at: Utc::now(),
                             });
 
-                            let verdict: CriticVerdict = prompts::extract_json_value(&c_resp.content)
-                                .and_then(|v| serde_json::from_value(v).ok())
-                                .unwrap_or(CriticVerdict {
-                                    approved: true,
-                                    score: 0.85,
-                                    feedback: c_resp.content.clone(),
-                                    required_changes: Vec::new(),
-                                });
+                            let verdict: Option<CriticVerdict> =
+                                prompts::extract_json_value(&c_resp.content)
+                                    .and_then(|v| serde_json::from_value(v).ok());
+                            // An answer nobody can read is not an approval.
+                            let Some(verdict) = verdict else {
+                                task.critic_feedback = Some(c_resp.content.clone());
+                                ctx.events.emit(
+                                    SwarmEvent::new(
+                                        &mission.id,
+                                        SwarmEventKind::AgentLog,
+                                        format!("The review of '{}' gave no clear verdict", task.key),
+                                    )
+                                    .with_task(&task.id)
+                                    .with_agent(&task.key),
+                                );
+                                break 'review;
+                            };
 
                             task.critic_feedback = Some(verdict.feedback.clone());
                             ctx.events.emit(
@@ -559,7 +595,7 @@ async fn run_single_task(
                                     .with_task(&task.id)
                                     .with_agent(&task.key),
                                 );
-                                continue;
+                                continue 'cycles;
                             }
                         }
                         Err(e) => {
@@ -578,6 +614,8 @@ async fn run_single_task(
 
                 task.status = TaskStatus::Completed;
                 task.completed_at = Some(Utc::now());
+                // Stored first, so whoever hears about it can read the result.
+                let _ = ctx.store.upsert_task(&task);
                 ctx.events.emit(
                     SwarmEvent::new(
                         &mission.id,
@@ -609,6 +647,7 @@ async fn run_single_task(
                 };
                 task.error = Some(err_msg.clone());
                 task.completed_at = Some(Utc::now());
+                let _ = ctx.store.upsert_task(&task);
 
                 let _ = ctx.store.insert_agent_run(&AgentRun {
                     id: Uuid::new_v4().to_string(),
@@ -651,51 +690,64 @@ async fn run_single_task(
     TaskOutcome { task, spawned }
 }
 
+/// Turns what an agent does into events, for the live view and the record.
 pub fn make_stream_sink(
     events: EventBus,
     mission_id: String,
-    task_id: String,
-    agent_name: String,
+    task_id: Option<String>,
+    agent: String,
 ) -> StreamSink {
-    Arc::new(move |signal: StreamSignal| match signal {
-        StreamSignal::SessionStarted(sid) => {
-            events.emit(
-                SwarmEvent::new(
-                    &mission_id,
-                    SwarmEventKind::AgentLog,
-                    format!("Agent '{agent_name}' started session {sid}"),
-                )
-                .with_task(&task_id)
-                .with_agent(&agent_name)
-                .with_data(json!({ "session_id": sid })),
-            );
+    let event = move |kind: SwarmEventKind, message: String| {
+        let event = SwarmEvent::new(&mission_id, kind, message).with_agent(&agent);
+        match &task_id {
+            Some(id) => event.with_task(id),
+            None => event,
         }
-        StreamSignal::TextDelta(text) => {
-            events.emit(
-                SwarmEvent::new(&mission_id, SwarmEventKind::AgentChunk, text)
-                    .with_task(&task_id)
-                    .with_agent(&agent_name),
-            );
+    };
+    // What it has said since it last did something. The words go out one by one and are not
+    // stored, so the message is stored as a whole when something else follows it.
+    let said = Mutex::new(String::new());
+    Arc::new(move |signal: StreamSignal| {
+        let over = match &signal {
+            StreamSignal::TextDelta(text) => {
+                said.lock().push_str(text);
+                false
+            }
+            StreamSignal::ToolStarted { .. } | StreamSignal::BrokenOff => true,
+            _ => false,
+        };
+        if over {
+            let text = std::mem::take(&mut *said.lock());
+            if !text.trim().is_empty() {
+                events.emit(event(SwarmEventKind::AgentSaid, text));
+            }
         }
-        StreamSignal::ToolUse { name, summary } => {
-            events.emit(
-                SwarmEvent::new(
-                    &mission_id,
-                    SwarmEventKind::AgentToolUse,
-                    format!("[{agent_name}] tool `{name}`: {summary}"),
-                )
-                .with_task(&task_id)
-                .with_agent(&agent_name)
-                .with_data(json!({ "tool": name, "summary": summary })),
-            );
-        }
-        StreamSignal::Log(msg) => {
-            events.emit(
-                SwarmEvent::new(&mission_id, SwarmEventKind::AgentLog, msg)
-                    .with_task(&task_id)
-                    .with_agent(&agent_name),
-            );
-        }
+        events.emit(match signal {
+            StreamSignal::BrokenOff => return,
+            StreamSignal::SessionStarted { id, provider } => event(
+                SwarmEventKind::AgentLog,
+                format!("Session {id} started"),
+            )
+            .with_data(json!({ "session_id": id, "provider": provider })),
+            StreamSignal::Model(model) => event(
+                SwarmEventKind::AgentAssigned,
+                format!("Answering with {model}"),
+            )
+            .with_data(json!({ "model": model })),
+            StreamSignal::TextDelta(text) => event(SwarmEventKind::AgentChunk, text),
+            StreamSignal::Thinking(text) => event(SwarmEventKind::AgentThinking, text),
+            StreamSignal::ToolStarted { id, name, summary } => event(
+                SwarmEventKind::AgentToolUse,
+                format!("{} {summary}", ToolKind::of(&name).verb(false)),
+            )
+            .with_data(json!({ "call_id": id, "tool": name, "summary": summary })),
+            StreamSignal::ToolFinished { id, summary, ok, output } => event(
+                SwarmEventKind::AgentToolResult,
+                if ok { "Done".to_string() } else { "Failed".to_string() },
+            )
+            .with_data(json!({ "call_id": id, "summary": summary, "ok": ok, "output": output })),
+            StreamSignal::Log(text) => event(SwarmEventKind::AgentLog, text),
+        });
     })
 }
 

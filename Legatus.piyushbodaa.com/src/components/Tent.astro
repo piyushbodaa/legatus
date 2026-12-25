@@ -1,0 +1,42 @@
+---
+/**
+ * The sign of an agent at work. Eight soldiers share a tent. One falls in after the other,
+ * and then they start again.
+ */
+interface Props {
+  height?: number;
+  y?: number;
+}
+
+const { height = 15, y } = Astro.props;
+const eight = [[0, 3], [1, 3], [0, 2], [1, 2], [0, 1], [1, 1], [0, 0], [1, 0]];
+---
+
+<svg viewBox="0 0 2 4" width={height / 2} height={height} y={y} aria-hidden="true">
+  {eight.map(([cx, cy], n) => <circle cx={cx + 0.5} cy={cy + 0.5} r="0.36" style={`--n:${n}`} />)}
+</svg>
+
+<style>
+  svg {
+    fill: currentColor;
+    vertical-align: -0.15em;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    circle {
+      animation: fall-in 1.3s linear infinite;
+      animation-delay: calc(var(--n) * 0.08s - 1.3s);
+    }
+  }
+
+  @keyframes fall-in {
+    0%,
+    55% {
+      opacity: 1;
+    }
+    56%,
+    100% {
+      opacity: 0.12;
+    }
+  }
+</style>

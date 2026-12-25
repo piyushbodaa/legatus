@@ -1,16 +1,17 @@
 use crate::config::{ProviderConfig, ProviderKind};
-use crate::error::{LegatusError, Result};
+use crate::error::Result;
 use crate::models::UsageStats;
-use crate::providers::{BackendRequest, BackendResponse, ModelBackend, StreamSignal};
+use crate::providers::cli::{self, CliEvent, CliJob, Text, ToolDone, ToolEvent, Usage};
+use crate::providers::tool::ToolKind;
+use crate::providers::{BackendRequest, BackendResponse, ModelBackend, tool};
 use async_trait::async_trait;
-use serde_json::{Value, json};
-use std::process::Stdio;
-use std::time::Instant;
+use serde_json::Value;
 use tempfile::NamedTempFile;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 
-/// First-class driver for xAI Grok Build CLI (`grok --prompt-file <file> --output-format stream-json`).
+const LABEL: &str = "Grok Build";
+
+/// Runs Grok Build headless: `grok --prompt-file <file> --output-format stream-json`.
 pub struct GrokCliBackend {
     name: String,
     config: ProviderConfig,
@@ -21,200 +22,151 @@ impl GrokCliBackend {
         Self { name, config }
     }
 
-    fn binary_name(&self) -> &str {
+    fn binary(&self) -> &str {
         self.config.binary.as_deref().unwrap_or("grok")
     }
 }
 
-#[derive(Debug, Default, PartialEq)]
-pub struct GrokStreamEvent {
-    pub session_id: Option<String>,
-    pub model: Option<String>,
-    pub text_delta: Option<String>,
-    pub tool_use: Option<(String, String)>,
-    pub final_result: Option<String>,
-    pub is_error: bool,
-    pub error_message: Option<String>,
-    pub usage: Option<UsageStats>,
-}
-
-/// Pure parser for `grok --output-format stream-json` / `streaming-json` NDJSON lines.
-pub fn parse_grok_stream_line(line: &str) -> Option<GrokStreamEvent> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() || !trimmed.starts_with('{') {
-        return None;
-    }
-    let val: Value = serde_json::from_str(trimmed).ok()?;
-    let mut ev = GrokStreamEvent {
-        session_id: val
-            .get("session_id")
-            .or_else(|| val.get("conversation_id"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(String::from),
+/// Reads one line of `grok --output-format stream-json --include-partial-messages`.
+pub fn parse_grok_stream_line(line: &str) -> Option<CliEvent> {
+    let val: Value = serde_json::from_str(line.trim()).ok().filter(Value::is_object)?;
+    let string = |v: Option<&Value>| v.and_then(Value::as_str).map(String::from);
+    let mut ev = CliEvent {
+        session_id: string(val.get("session_id").or_else(|| val.get("conversation_id")))
+            .filter(|s| !s.is_empty()),
         ..Default::default()
     };
 
-    let ev_type = val
-        .get("type")
-        .or_else(|| val.get("event"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-
-    match ev_type {
-        "system" | "init" | "session.started" => {
-            ev.model = val.get("model").and_then(|v| v.as_str()).map(String::from);
-        }
+    let kind = val.get("type").or_else(|| val.get("event")).and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "system" | "init" | "session.started" => ev.model = string(val.get("model")),
+        "thinking" => ev.thinking = Some(string(val.get("text")).unwrap_or_default()),
         "stream_event" | "content_block_delta" | "text_delta" | "delta" => {
-            if let Some(delta) = val
+            let words = val
                 .pointer("/event/delta/text")
                 .or_else(|| val.pointer("/delta/text"))
                 .or_else(|| val.get("delta"))
-                .or_else(|| val.get("text"))
-                .and_then(|v| v.as_str())
-                && !delta.is_empty()
-            {
-                ev.text_delta = Some(delta.to_string());
-            }
+                .or_else(|| val.get("text"));
+            ev.text = string(words).filter(|t| !t.is_empty()).map(Text::Part);
         }
         "assistant" | "message" => {
-            let msg = val.get("message").unwrap_or(&val);
-            ev.model = msg.get("model").and_then(|v| v.as_str()).map(String::from);
-            if let Some(blocks) = msg.get("content").and_then(|v| v.as_array()) {
-                let mut texts = Vec::new();
-                for block in blocks {
-                    match block.get("type").and_then(|v| v.as_str()) {
-                        Some("text") => {
-                            if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
-                                texts.push(t.to_string());
+            let message = val.get("message").unwrap_or(&val);
+            ev.model = string(message.get("model"));
+            let mut words = String::new();
+            match message.get("content") {
+                Some(Value::String(s)) => words.push_str(s),
+                Some(Value::Array(blocks)) => {
+                    for block in blocks {
+                        match block.get("type").and_then(Value::as_str) {
+                            Some("text") => {
+                                words.push_str(block.get("text").and_then(Value::as_str).unwrap_or(""));
                             }
+                            Some("tool_use" | "tool_call") => ev.tools.push(started(block)),
+                            _ => {}
                         }
-                        Some("tool_use") | Some("tool_call") => {
-                            let name = block
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("tool")
-                                .to_string();
-                            let summary = block
-                                .get("input")
-                                .or_else(|| block.get("arguments"))
-                                .map(|v| truncate_str(&v.to_string(), 140))
-                                .unwrap_or_default();
-                            ev.tool_use = Some((name, summary));
-                        }
-                        _ => {}
                     }
                 }
-                if !texts.is_empty() {
-                    ev.text_delta = Some(texts.join("\n"));
-                }
-            } else if let Some(s) = msg.get("content").and_then(|v| v.as_str())
-                && !s.is_empty()
-            {
-                ev.text_delta = Some(s.to_string());
+                _ => {}
+            }
+            if !words.is_empty() {
+                // Every message is sent in pieces, and then once more as a whole. Only the last
+                // one can be told from a piece, because it carries no timestamp.
+                let stamped = val.get("timestamp_ms").is_some();
+                ev.text = Some(if stamped { Text::PartOrWhole(words) } else { Text::Whole(words) });
             }
         }
-        "tool_use" | "tool_call" | "tool.started" => {
-            let name = val
-                .get("name")
-                .or_else(|| val.get("tool_name"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("tool")
-                .to_string();
-            let summary = val
-                .get("input")
-                .or_else(|| val.get("arguments"))
-                .map(|v| truncate_str(&v.to_string(), 140))
-                .unwrap_or_default();
-            ev.tool_use = Some((name, summary));
-        }
+        "tool_use" | "tool_call" | "tool.started" => ev.tools.push(tool_call(&val)),
         "result" | "done" | "turn.completed" => {
-            ev.is_error = val
-                .get("is_error")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-                || val
-                    .get("subtype")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|s| s.starts_with("error"));
-
-            let text = val
-                .get("result")
-                .or_else(|| val.get("response"))
-                .or_else(|| val.get("text"))
-                .and_then(|v| v.as_str())
-                .map(String::from);
-
-            if ev.is_error {
-                ev.error_message = val
-                    .get("error")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-                    .or(text)
-                    .or_else(|| Some("grok CLI returned error result".to_string()));
+            let subtype = val.get("subtype").and_then(Value::as_str).unwrap_or("");
+            let failed = val.get("is_error").and_then(Value::as_bool) == Some(true)
+                || subtype.starts_with("error");
+            let text = string(val.get("result").or_else(|| val.get("response")).or_else(|| val.get("text")));
+            if failed {
+                ev.error = string(val.get("error")).or(text).or_else(|| Some(subtype.replace('_', " ")));
             } else {
-                ev.final_result = text;
+                ev.final_text = val
+                    .get("structured_output")
+                    .filter(|v| !v.is_null())
+                    .map(Value::to_string)
+                    .or(text);
             }
-
-            if let Some(u) = val.get("usage") {
-                ev.usage = Some(UsageStats {
-                    input_tokens: u
-                        .get("input_tokens")
-                        .or_else(|| u.get("prompt_tokens"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0),
-                    output_tokens: u
-                        .get("output_tokens")
-                        .or_else(|| u.get("completion_tokens"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0),
-                    cached_tokens: u
-                        .get("cache_read_input_tokens")
-                        .or_else(|| u.get("cached_tokens"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0),
+            if let Some(usage) = val.get("usage") {
+                let used = |keys: &[&str]| keys.iter().find_map(|k| usage.get(*k).and_then(Value::as_u64)).unwrap_or(0);
+                ev.usage = Some(Usage::Total(UsageStats {
+                    input_tokens: used(&["inputTokens", "input_tokens", "prompt_tokens"]),
+                    output_tokens: used(&["outputTokens", "output_tokens", "completion_tokens"]),
+                    cached_tokens: used(&["cacheReadTokens", "cache_read_input_tokens", "cached_tokens"]),
                     cost_usd: val
                         .get("total_cost_usd")
-                        .or_else(|| u.get("cost_usd"))
-                        .and_then(|v| v.as_f64())
+                        .or_else(|| usage.get("cost_usd"))
+                        .and_then(Value::as_f64)
                         .unwrap_or(0.0),
-                    num_turns: val
-                        .get("num_turns")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(1) as u32,
-                });
+                    num_turns: val.get("num_turns").and_then(Value::as_u64).unwrap_or(1) as u32,
+                }));
             }
         }
         "error" => {
-            ev.is_error = true;
-            ev.error_message = val
-                .get("message")
-                .or_else(|| val.get("error"))
-                .and_then(|v| v.as_str())
-                .map(String::from)
-                .or_else(|| Some(val.to_string()));
+            ev.error = string(val.get("message").or_else(|| val.get("error"))).or_else(|| Some(val.to_string()));
         }
-        _ => {
-            if let Some(t) = val
-                .get("result")
-                .or_else(|| val.get("response"))
-                .and_then(|v| v.as_str())
-            {
-                ev.final_result = Some(t.to_string());
-            }
-        }
+        _ => {}
     }
-
     Some(ev)
 }
 
-fn truncate_str(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max_chars).collect();
-        out.push_str("...");
-        out
+/// `{"tool_call": {"shellToolCall": {"args": {…}, "result": {…}}}, "call_id": …}` for some
+/// tools, `{"tool_call": {"function": {"name": …, "arguments": "{…}", "result": {…}}}, …}`
+/// for the others.
+fn tool_call(val: &Value) -> ToolEvent {
+    let call = val.get("tool_call").and_then(Value::as_object).and_then(|calls| {
+        if let Some(call) = calls.get("function") {
+            let name = call.get("name").and_then(Value::as_str)?;
+            return Some((name, call, arguments(call.get("arguments"))));
+        }
+        let (name, call) = calls.iter().find(|(_, v)| v.get("args").is_some() || v.get("result").is_some())?;
+        Some((name.trim_end_matches("ToolCall"), call, arguments(call.get("args"))))
+    });
+    let Some((name, call, input)) = call else {
+        return started(val);
+    };
+    let done = (val.get("subtype").and_then(Value::as_str) == Some("completed")).then(|| {
+        let result = call.get("result").unwrap_or(&Value::Null);
+        let success = result.get("success");
+        let exit_code = success.and_then(|s| s.get("exitCode").or_else(|| s.get("exit_code"))).and_then(Value::as_i64);
+        let output = tool::output_text(success.or_else(|| result.get("error")).unwrap_or(result));
+        let wrapping = |line: &&str| !line.starts_with("<workspace_result") && *line != "</workspace_result>";
+        ToolDone {
+            // A search that finds nothing ends with 1, and has not failed.
+            ok: success.is_some() && (ToolKind::of(name) != ToolKind::Run || exit_code.unwrap_or(0) == 0),
+            output: output.lines().filter(wrapping).collect::<Vec<_>>().join("\n"),
+        }
+    });
+    ToolEvent {
+        id: val.get("call_id").and_then(Value::as_str).unwrap_or(name).to_string(),
+        name: name.to_string(),
+        summary: tool::summarize(name, &input),
+        done,
+    }
+}
+
+/// What a tool was given, which may be JSON inside of a string.
+fn arguments(given: Option<&Value>) -> Value {
+    match given {
+        Some(Value::String(text)) => serde_json::from_str(text).unwrap_or(Value::Null),
+        Some(value) => value.clone(),
+        None => Value::Null,
+    }
+}
+
+/// The plain `{"name": …, "input": …}` shape.
+fn started(val: &Value) -> ToolEvent {
+    let string = |keys: &[&str]| keys.iter().find_map(|k| val.get(*k).and_then(Value::as_str));
+    let name = string(&["name", "tool_name"]).unwrap_or("tool").to_string();
+    let input = arguments(val.get("input").or_else(|| val.get("arguments")));
+    ToolEvent {
+        id: string(&["id", "call_id"]).unwrap_or(&name).to_string(),
+        summary: tool::summarize(&name, &input),
+        name,
+        done: None,
     }
 }
 
@@ -233,234 +185,108 @@ impl ModelBackend for GrokCliBackend {
     }
 
     fn check_ready(&self) -> (bool, String) {
-        let bin = self.binary_name();
-        match which::which(bin) {
-            Ok(path) => (true, format!("CLI binary ready at {}", path.display())),
-            Err(_) => (false, format!("binary '{bin}' not found in PATH")),
-        }
+        cli::presence(self.binary())
     }
 
     async fn execute(&self, req: BackendRequest) -> Result<BackendResponse> {
-        let start = Instant::now();
-        let bin = self.binary_name();
-        let resolved = which::which(bin).map_err(|_| {
-            LegatusError::provider_err(
-                &self.name,
-                format!("Grok Build CLI binary '{bin}' not found in PATH"),
-                false,
-            )
-        })?;
+        let mut cmd = Command::new(cli::locate(&self.name, LABEL, self.binary())?);
+        let prompt = NamedTempFile::new()?;
+        std::fs::write(prompt.path(), &req.prompt)?;
 
-        // Write prompt & optional system prompt cleanly to temp files (zero argv length issues).
-        let prompt_tmp = NamedTempFile::new()?;
-        std::fs::write(prompt_tmp.path(), req.prompt.as_bytes())?;
-
-        let _sys_tmp = if let Some(sys) = &req.system_prompt
-            && !sys.trim().is_empty()
+        cmd.arg("--prompt-file").arg(prompt.path());
+        cmd.args(["--output-format", "stream-json", "--include-partial-messages", "--no-alt-screen"]);
+        // Added to Grok's own instructions, not in place of them.
+        if let Some(rules) = &req.system_prompt
+            && !rules.trim().is_empty()
         {
-            let f = NamedTempFile::new()?;
-            std::fs::write(f.path(), sys.as_bytes())?;
-            Some(f)
-        } else {
-            None
-        };
-
-        let mut cmd = Command::new(resolved);
-        cmd.arg("--prompt-file")
-            .arg(prompt_tmp.path())
-            .arg("--output-format")
-            .arg("stream-json")
-            .arg("--include-partial-messages")
-            .arg("--no-alt-screen");
-
-        if let Some(sys_file) = &_sys_tmp {
-            cmd.arg("--system-prompt-file").arg(sys_file.path());
+            cmd.arg("--rules").arg(rules);
         }
-
-        let selected_model = req
-            .model_override
-            .as_deref()
-            .or(self.config.model.as_deref());
-        if let Some(model) = selected_model {
+        let model = req.model_override.clone().or_else(|| self.config.model.clone());
+        if let Some(model) = &model {
             cmd.arg("--model").arg(model);
         }
-
         if let Some(effort) = &self.config.effort {
             cmd.arg("--reasoning-effort").arg(effort);
         }
-
         if let Some(mode) = &self.config.permission_mode {
             cmd.arg("--permission-mode").arg(mode);
         }
-
         if self.config.yolo || self.config.dangerously_skip_permissions {
             cmd.arg("--always-approve");
         }
-
         if let Some(sandbox) = &self.config.sandbox {
             cmd.arg("--sandbox").arg(sandbox);
         }
-
-        if let Some(max_turns) = self.config.max_turns {
-            cmd.arg("--max-turns").arg(max_turns.to_string());
+        if let Some(turns) = self.config.max_turns {
+            cmd.arg("--max-turns").arg(turns.to_string());
         }
-
         if let Some(dir) = &req.working_dir {
-            cmd.arg("--cwd").arg(dir);
-            cmd.current_dir(dir);
+            cmd.arg("--cwd").arg(dir).current_dir(dir);
         }
-
         if req.use_worktree.unwrap_or(self.config.use_worktree) {
             cmd.arg("--worktree");
         }
-
-        if let Some(sid) = &req.resume_session_id {
-            cmd.arg("--resume").arg(sid);
+        if let Some(session) = &req.resume_session_id {
+            cmd.arg("--resume").arg(session);
         }
-
         if let Some(schema) = &req.json_schema {
             cmd.arg("--json-schema").arg(schema.to_string());
         }
+        cmd.args(&self.config.extra_args);
 
-        for extra in &self.config.extra_args {
-            cmd.arg(extra);
+        CliJob {
+            provider: &self.name,
+            label: LABEL,
+            command: cmd,
+            stdin: None,
+            parse: parse_grok_stream_line,
+            model,
+            answer_file: None,
+            // Its summary field glues all messages together without a space.
+            prefer_last_message: true,
         }
-
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        let mut child = cmd.spawn().map_err(|e| {
-            LegatusError::provider_err(&self.name, format!("failed spawning grok CLI: {e}"), true)
-        })?;
-
-        let stdout = child.stdout.take().ok_or_else(|| {
-            LegatusError::provider_err(&self.name, "failed capturing grok stdout", false)
-        })?;
-        let stderr = child.stderr.take().ok_or_else(|| {
-            LegatusError::provider_err(&self.name, "failed capturing grok stderr", false)
-        })?;
-
-        let stderr_task = tokio::spawn(async move {
-            let mut buf = String::new();
-            let mut r = stderr;
-            let _ = r.read_to_string(&mut buf).await;
-            buf
-        });
-
-        let mut reader = BufReader::new(stdout).lines();
-        let mut session_id: Option<String> = req.resume_session_id.clone();
-        let mut observed_model: Option<String> = selected_model.map(String::from);
-        let mut final_result: Option<String> = None;
-        let mut fallback_text = String::new();
-        let mut usage = UsageStats::default();
-        let mut stream_error: Option<String> = None;
-
-        loop {
-            tokio::select! {
-                _ = req.cancel.cancelled() => {
-                    let _ = child.kill().await;
-                    return Err(LegatusError::Cancelled(format!("grok CLI worker '{}' cancelled", req.agent_name)));
-                }
-                line_res = reader.next_line() => {
-                    match line_res {
-                        Ok(Some(line)) => {
-                            if let Some(ev) = parse_grok_stream_line(&line) {
-                                if let Some(sid) = ev.session_id {
-                                    if session_id.is_none()
-                                        && let Some(sink) = &req.stream_sink
-                                    {
-                                        sink(StreamSignal::SessionStarted(sid.clone()));
-                                    }
-                                    session_id = Some(sid);
-                                }
-                                if let Some(m) = ev.model {
-                                    observed_model = Some(m);
-                                }
-                                if let Some(delta) = ev.text_delta {
-                                    if let Some(sink) = &req.stream_sink {
-                                        sink(StreamSignal::TextDelta(delta.clone()));
-                                    }
-                                    fallback_text.push_str(&delta);
-                                }
-                                if let Some((tool_name, summary)) = ev.tool_use
-                                    && let Some(sink) = &req.stream_sink
-                                {
-                                    sink(StreamSignal::ToolUse { name: tool_name, summary });
-                                }
-                                if let Some(res) = ev.final_result {
-                                    final_result = Some(res);
-                                }
-                                if ev.is_error {
-                                    stream_error = ev.error_message.or(Some("grok CLI returned error".into()));
-                                }
-                                if let Some(u) = ev.usage {
-                                    usage = u;
-                                }
-                            } else if !line.trim().is_empty() {
-                                if !fallback_text.is_empty() {
-                                    fallback_text.push('\n');
-                                }
-                                fallback_text.push_str(&line);
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(e) => {
-                            let _ = child.kill().await;
-                            return Err(LegatusError::provider_err(
-                                &self.name,
-                                format!("error reading grok stdout: {e}"),
-                                true,
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-
-        let status = child.wait().await.map_err(|e| {
-            LegatusError::provider_err(&self.name, format!("failed waiting on grok CLI: {e}"), true)
-        })?;
-        let stderr_text = stderr_task.await.unwrap_or_default();
-
-        if let Some(err_msg) = stream_error {
-            let retryable = is_retryable(&err_msg);
-            return Err(LegatusError::provider_err(&self.name, err_msg, retryable));
-        }
-
-        if !status.success() {
-            let msg = if !stderr_text.trim().is_empty() {
-                stderr_text.trim().to_string()
-            } else {
-                format!("grok CLI exited with status {status}")
-            };
-            let retryable = is_retryable(&msg);
-            return Err(LegatusError::provider_err(&self.name, msg, retryable));
-        }
-
-        let content = final_result.unwrap_or(fallback_text).trim().to_string();
-
-        Ok(BackendResponse {
-            provider: self.name.clone(),
-            model: observed_model.unwrap_or_else(|| "grok-cli".to_string()),
-            content,
-            session_id,
-            usage,
-            duration_ms: start.elapsed().as_millis() as u64,
-            raw_metadata: json!({
-                "cli": "grok",
-                "stderr_len": stderr_text.len(),
-            }),
-        })
+        .run(&req)
+        .await
     }
 }
 
-fn is_retryable(msg: &str) -> bool {
-    let lower = msg.to_lowercase();
-    lower.contains("rate limit")
-        || lower.contains("429")
-        || lower.contains("overloaded")
-        || lower.contains("timeout")
-        || lower.contains("503")
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Files are read, searched and changed with messages of another shape than commands.
+    #[test]
+    fn both_shapes_of_a_tool_call_are_understood() {
+        let read = |line: &str| parse_grok_stream_line(line).unwrap().tools.remove(0);
+        let edit = read(
+            r#"{"type":"tool_call","subtype":"started","call_id":"1","tool_call":{"function":{"name":"search_replace","arguments":"{\"file_path\":\"a.txt\",\"old_string\":\"two\",\"new_string\":\"2\"}"}}}"#,
+        );
+        assert_eq!((edit.name.as_str(), edit.summary.as_str()), ("search_replace", "a.txt (+1 −1)"));
+        assert!(edit.done.is_none());
+
+        let edited = read(
+            r#"{"type":"tool_call","subtype":"completed","call_id":"1","tool_call":{"function":{"name":"search_replace","arguments":"{\"file_path\":\"a.txt\"}","result":{"success":{"type":"SearchReplace","EditsApplied":{"absolute_path":"/w/a.txt","edits":{"details":[]}}}}}}}"#,
+        );
+        let done = edited.done.unwrap();
+        assert!(done.ok && done.output.is_empty(), "{}", done.output);
+
+        // Nothing found. The bytes are `<workspace_result>`, a line, and the closing tag.
+        let text = "<workspace_result workspace_path=\"/w\">\nNo matches found\n</workspace_result>";
+        let line = serde_json::json!({
+            "type": "tool_call", "subtype": "completed", "call_id": "2",
+            "tool_call": {"function": {
+                "name": "grep", "arguments": "{\"pattern\":\"x\",\"path\":\"/w\"}",
+                "result": {"success": {"type": "GrepSearch", "stdout": text.as_bytes(), "exit_code": 1}},
+            }},
+        });
+        let search = read(&line.to_string());
+        let done = search.done.unwrap();
+        assert_eq!((search.summary.as_str(), done.ok, done.output.as_str()), ("x in /w", true, "No matches found"));
+
+        let shell = read(
+            r#"{"type":"tool_call","subtype":"completed","call_id":"3","tool_call":{"shellToolCall":{"args":{"command":"false"},"result":{"success":{"stdout":"","exitCode":1}}}}}"#,
+        );
+        assert_eq!((shell.name.as_str(), shell.summary.as_str()), ("shell", "false"));
+        assert!(!shell.done.unwrap().ok);
+    }
 }

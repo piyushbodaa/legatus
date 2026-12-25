@@ -1,8 +1,9 @@
 [package]
 name = "legatus"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "Legatus — High-concurrency Rust model & AI agent swarm orchestrator supporting Claude Code CLI, Codex CLI, and universal LLM providers"
+rust-version = "1.89"
+description = "Command an army of AI agents: Claude Code, Codex, Grok Build, Antigravity, Muse Code, Hermes and OpenCode, from one terminal"
 authors = ["Legatus"]
 
 [lib]
@@ -36,8 +37,13 @@ toml = "0.8"
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+unicode-segmentation = "1"
+unicode-width = "0.2"
 uuid = { version = "1", features = ["v4", "serde"] }
 which = "7"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 http-body-util = "0.1"

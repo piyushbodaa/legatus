@@ -1,0 +1,33 @@
+{"type":"system","subtype":"init","session_id":"id-1","model":"claude-sonnet-5-6"}
+{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"id-2","name":"Bash","input":{}}},"session_id":"id-1","parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}},"session_id":"id-1","parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\": \"ls"}},"session_id":"id-1","parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\", \"description\": \"List files in current directory"}},"session_id":"id-1","parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"}"}},"session_id":"id-1","parent_tool_use_id":null}
+{"type":"assistant","message":{"model":"claude-sonnet-5-6","role":"assistant","content":[{"type":"tool_use","id":"id-2","name":"Bash","input":{"command":"ls","description":"List files in current directory"}}]},"parent_tool_use_id":null,"session_id":"id-1"}
+{"type":"stream_event","event":{"type":"content_block_stop","index":0},"session_id":"id-1","parent_tool_use_id":null}
+{"type":"user","message":{"role":"user","content":[{"tool_use_id":"id-2","type":"tool_result","content":"hello.txt","is_error":false}]},"parent_tool_use_id":null,"session_id":"id-1"}
+{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}},"session_id":"id-1","parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"","estimated_tokens":null}},"session_id":"id-1","parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta"}},"session_id":"id-1","parent_tool_use_id":null}
+{"type":"assistant","message":{"model":"claude-sonnet-5-6","role":"assistant","content":[{"type":"thinking","thinking":""}]},"parent_tool_use_id":null,"session_id":"id-1"}
+{"type":"stream_event","event":{"type":"content_block_stop","index":0},"session_id":"id-1","parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}},"session_id":"id-1","parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Roman legions,"}},"session_id":"id-1","parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" typ"}},"session_id":"id-1","parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"ically num"}},"session_id":"id-1","parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"bering around five thousand he"}},"session_id":"id-1","parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"avily armed infantry,"}},"session_id":"id-1","parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" combined r"}},"session_id":"id-1","parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"igorous training"}},"session_id":"id-1","parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":", disciplined form"}},"session_id":"id-1","parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"ations and rem"}},"session_id":"id-1","parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"arkable engineering skill"}},"session_id":"id-1","parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":", enabling Rome to"}},"session_id":"id-1","parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" conquer, f"}},"session_id":"id-1","parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"ortify and gov"}},"session_id":"id-1","parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"ern vast territories for"}},"session_id":"id-1","parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" centuries."}},"session_id":"id-1","parent_tool_use_id":null}
+{"type":"assistant","message":{"model":"claude-sonnet-5-6","role":"assistant","content":[{"type":"text","text":"Roman legions, typically numbering around five thousand heavily armed infantry, combined rigorous training, disciplined formations and remarkable engineering skill, enabling Rome to conquer, fortify and govern vast territories for centuries."}]},"parent_tool_use_id":null,"session_id":"id-1"}
+{"type":"stream_event","event":{"type":"content_block_stop","index":1},"session_id":"id-1","parent_tool_use_id":null}
+{"type":"result","subtype":"success","is_error":false,"result":"Roman legions, typically numbering around five thousand heavily armed infantry, combined rigorous training, disciplined formations and remarkable engineering skill, enabling Rome to conquer, fortify and govern vast territories for centuries.","session_id":"id-1","total_cost_usd":0.0793275,"num_turns":2,"usage":{"input_tokens":4,"cache_creation_input_tokens":18418,"cache_read_input_tokens":38175,"output_tokens":183}}

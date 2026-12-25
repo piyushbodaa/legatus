@@ -1,0 +1,18 @@
+{"event":"init","conversation_id":"id-1","init":{}}
+{"event":"step_update","step_update":{"conversation_id":"id-1","step_index":0,"state":"DONE","step_type":"user_input"}}
+{"event":"step_update","step_update":{"conversation_id":"id-1","step_index":1,"state":"DONE","step_type":"agent_response","duration_seconds":5.475677866,"usage":{"input_tokens":14355,"output_tokens":99,"thinking_tokens":59,"cache_read_tokens":0,"total_tokens":14454}}}
+{"event":"step_update","step_update":{"conversation_id":"id-1","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls"}}}}
+{"event":"step_update","step_update":{"conversation_id":"id-1","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","duration_seconds":1.020836106,"tool_info":{"name":"run_command","parameters":{"CommandLine":"ls"},"output":"Command exited with code 0.\n\nCommand output:\nhello.txt\r\n"}}}
+{"event":"step_update","step_update":{"conversation_id":"id-1","step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"Roman legions were disci"}}
+{"event":"step_update","step_update":{"conversation_id":"id-1","step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"plined milit"}}
+{"event":"step_update","step_update":{"conversation_id":"id-1","step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"ary units of heavily arm"}}
+{"event":"step_update","step_update":{"conversation_id":"id-1","step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"ored citizen"}}
+{"event":"step_update","step_update":{"conversation_id":"id-1","step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":" infantrymen whose flexible tactical"}}
+{"event":"step_update","step_update":{"conversation_id":"id-1","step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":" formations, rigorous en"}}
+{"event":"step_update","step_update":{"conversation_id":"id-1","step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"gineering sk"}}
+{"event":"step_update","step_update":{"conversation_id":"id-1","step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"ills, and relentless log"}}
+{"event":"step_update","step_update":{"conversation_id":"id-1","step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"istics enabl"}}
+{"event":"step_update","step_update":{"conversation_id":"id-1","step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"ed Rome to conquer and g"}}
+{"event":"step_update","step_update":{"conversation_id":"id-1","step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"overn its vast empire."}}
+{"event":"step_update","step_update":{"conversation_id":"id-1","step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"\n","duration_seconds":7.185163362,"usage":{"input_tokens":2355,"output_tokens":491,"thinking_tokens":456,"cache_read_tokens":12135,"total_tokens":2846}}}
+{"event":"result","result":{"conversation_id":"id-1","status":"SUCCESS","response":"Roman legions were disciplined military units of heavily armored citizen infantrymen whose flexible tactical formations, rigorous engineering skills, and relentless logistics enabled Rome to conquer and govern its vast empire.\n","duration_seconds":12.881371531,"num_turns":1,"usage":{"input_tokens":16710,"output_tokens":590,"thinking_tokens":515,"cache_read_tokens":12135,"total_tokens":17300}}}

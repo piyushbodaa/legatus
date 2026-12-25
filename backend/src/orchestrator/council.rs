@@ -134,7 +134,7 @@ pub async fn run_council(
 
     let nodes: Vec<TaskNode> = specs
         .into_iter()
-        .map(|s| TaskNode::from_spec(&mission.id, s))
+        .map(|s| dag::node(mission, s))
         .collect();
     let completed = dag::execute_dag(mission, nodes, ctx.clone()).await?;
     synthesize_mission(mission, &completed, &ctx).await

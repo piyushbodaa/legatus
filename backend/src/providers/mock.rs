@@ -201,7 +201,10 @@ impl ModelBackend for MockBackend {
         };
 
         if let Some(sink) = &req.stream_sink {
-            sink(StreamSignal::SessionStarted(format!("mock-sess-{seq}")));
+            sink(StreamSignal::SessionStarted {
+                id: format!("mock-sess-{seq}"),
+                provider: self.name.clone(),
+            });
             sink(StreamSignal::TextDelta(content.clone()));
         }
 

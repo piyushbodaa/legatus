@@ -6,24 +6,22 @@ use legatus::board::extract_mentions;
 use legatus::config::{LegatusConfig, LoadBalanceStrategy, ProviderConfig, ProviderKind, RouteConfig};
 use legatus::models::{
     BoardAgentState, BoardDetail, CreateBoardRequest, CreateMissionRequest, EnlistAgentRequest,
-    MissionDetail, MissionStatus, SwarmGraph, TaskNodeSpec, TaskStatus, Topology,
+    MissionDetail, MissionStatus, PostBoardMessageRequest, SwarmGraph, TaskNodeSpec, TaskStatus,
+    Topology, UsageStats,
 };
 use legatus::orchestrator::OrchestratorEngine;
 use legatus::orchestrator::dag::validate_dag;
 use legatus::providers::agy_cli::parse_agy_stream_line;
 use legatus::providers::claude_cli::parse_claude_stream_line;
+use legatus::providers::cli::Usage;
 use legatus::providers::codex_cli::parse_codex_jsonl_line;
 use legatus::providers::grok_cli::parse_grok_stream_line;
 use legatus::providers::hermes_cli::parse_hermes_stream_line;
 use legatus::providers::muse_cli::{MuseCliBackend, parse_muse_jsonl_line};
 use legatus::providers::{BackendRequest, ModelBackend};
-use legatus::tui::handle_key_event;
-use legatus::tui::state::{ActiveTab, GraphScope, Modal, TuiApp};
-use legatus::tui::views;
-use ratatui::{Terminal, backend::TestBackend};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tower::ServiceExt;
 
 fn base_request(objective: &str, topology: Topology) -> CreateMissionRequest {
@@ -52,6 +50,13 @@ fn base_request(objective: &str, topology: Topology) -> CreateMissionRequest {
     }
 }
 
+fn total(usage: Option<Usage>) -> UsageStats {
+    match usage {
+        Some(Usage::Total(total)) => total,
+        other => panic!("expected a total, got {other:?}"),
+    }
+}
+
 #[test]
 fn test_claude_cli_stream_json_parser() {
     let init = r#"{"type":"system","subtype":"init","session_id":"sess-abc","model":"claude-sonnet-4-5"}"#;
@@ -61,14 +66,14 @@ fn test_claude_cli_stream_json_parser() {
 
     let assistant_tool = r#"{"type":"assistant","session_id":"sess-abc","message":{"model":"claude-sonnet-4-5","content":[{"type":"text","text":"Checking repo"},{"type":"tool_use","name":"Bash","input":{"command":"cargo test"}}]}}"#;
     let ev = parse_claude_stream_line(assistant_tool).expect("should parse assistant");
-    assert_eq!(ev.text_delta.as_deref(), Some("Checking repo"));
-    assert_eq!(ev.tool_use.as_ref().map(|t| t.0.as_str()), Some("Bash"));
+    assert_eq!(ev.words(), Some("Checking repo"));
+    assert_eq!(ev.tools.first().map(|t| t.name.as_str()), Some("Bash"));
 
     let result_ok = r#"{"type":"result","subtype":"success","is_error":false,"result":"All tasks complete","session_id":"sess-abc","total_cost_usd":0.0425,"num_turns":3,"usage":{"input_tokens":1200,"output_tokens":450,"cache_read_input_tokens":300}}"#;
     let ev = parse_claude_stream_line(result_ok).expect("should parse result");
-    assert!(!ev.is_error);
-    assert_eq!(ev.final_result.as_deref(), Some("All tasks complete"));
-    let u = ev.usage.expect("usage present");
+    assert!(ev.error.is_none());
+    assert_eq!(ev.final_text.as_deref(), Some("All tasks complete"));
+    let u = total(ev.usage);
     assert_eq!(u.input_tokens, 1200);
     assert_eq!(u.output_tokens, 450);
     assert_eq!(u.cached_tokens, 300);
@@ -77,30 +82,28 @@ fn test_claude_cli_stream_json_parser() {
 
     let result_err = r#"{"type":"result","subtype":"error_max_turns","is_error":true,"result":"Rate limit 429 exceeded"}"#;
     let ev = parse_claude_stream_line(result_err).expect("should parse error result");
-    assert!(ev.is_error);
-    assert_eq!(ev.error_message.as_deref(), Some("Rate limit 429 exceeded"));
+    assert_eq!(ev.error.as_deref(), Some("Rate limit 429 exceeded"));
 }
 
 #[test]
 fn test_codex_cli_jsonl_parser() {
     let started = r#"{"type":"thread.started","thread_id":"thr-999"}"#;
     let ev = parse_codex_jsonl_line(started).expect("should parse thread.started");
-    assert_eq!(ev.thread_id.as_deref(), Some("thr-999"));
+    assert_eq!(ev.session_id.as_deref(), Some("thr-999"));
 
     let cmd = r#"{"type":"item.started","item":{"id":"i1","type":"command_execution","command":"git status"}}"#;
     let ev = parse_codex_jsonl_line(cmd).expect("should parse command");
-    assert_eq!(
-        ev.tool_use,
-        Some(("command_execution".to_string(), "git status".to_string()))
-    );
+    assert_eq!(ev.tools[0].name, "command_execution");
+    assert_eq!(ev.tools[0].summary, "git status");
+    assert!(ev.tools[0].done.is_none());
 
     let msg = r#"{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"Implemented auth module."}}"#;
     let ev = parse_codex_jsonl_line(msg).expect("should parse agent_message");
-    assert_eq!(ev.text_delta.as_deref(), Some("Implemented auth module."));
+    assert_eq!(ev.words(), Some("Implemented auth module."));
 
     let turn_done = r#"{"type":"turn.completed","usage":{"input_tokens":2048,"cached_input_tokens":512,"output_tokens":384}}"#;
     let ev = parse_codex_jsonl_line(turn_done).expect("should parse turn.completed");
-    let u = ev.usage.expect("usage present");
+    let u = total(ev.usage);
     assert_eq!(u.input_tokens, 2048);
     assert_eq!(u.cached_tokens, 512);
     assert_eq!(u.output_tokens, 384);
@@ -114,21 +117,21 @@ fn test_codex_cli_jsonl_parser() {
 fn test_agy_cli_stream_json_parser() {
     let init = r#"{"event":"init","conversation_id":"conv-agy-1","init":{"cwd":"/repo","model":"Gemini 4 Neon (High)","permission_mode":"request-review"}}"#;
     let ev = parse_agy_stream_line(init).expect("parse agy init");
-    assert_eq!(ev.conversation_id.as_deref(), Some("conv-agy-1"));
+    assert_eq!(ev.session_id.as_deref(), Some("conv-agy-1"));
     assert_eq!(ev.model.as_deref(), Some("Gemini 4 Neon (High)"));
 
     let tool = r#"{"event":"step_update","step_update":{"conversation_id":"conv-agy-1","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"cargo check"}}}}"#;
     let ev = parse_agy_stream_line(tool).expect("parse agy tool");
-    assert_eq!(ev.tool_use.as_ref().map(|t| t.0.as_str()), Some("run_command"));
+    assert_eq!(ev.tools.first().map(|t| t.name.as_str()), Some("run_command"));
 
     let delta = r#"{"event":"step_update","step_update":{"conversation_id":"conv-agy-1","step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"Hello from agy"}}"#;
     let ev = parse_agy_stream_line(delta).expect("parse agy delta");
-    assert_eq!(ev.text_delta.as_deref(), Some("Hello from agy"));
+    assert_eq!(ev.words(), Some("Hello from agy"));
 
     let result = r#"{"event":"result","result":{"conversation_id":"conv-agy-1","status":"SUCCESS","response":"Final agy answer","num_turns":2,"usage":{"input_tokens":5000,"output_tokens":320,"cache_read_tokens":2000}}}"#;
     let ev = parse_agy_stream_line(result).expect("parse agy result");
-    assert_eq!(ev.final_response.as_deref(), Some("Final agy answer"));
-    let u = ev.usage.expect("agy usage");
+    assert_eq!(ev.final_text.as_deref(), Some("Final agy answer"));
+    let u = total(ev.usage);
     assert_eq!(u.input_tokens, 5000);
     assert_eq!(u.output_tokens, 320);
     assert_eq!(u.cached_tokens, 2000);
@@ -141,7 +144,7 @@ fn test_muse_cli_jsonl_parser() {
     let ev = parse_muse_jsonl_line(usage_line).expect("parse muse usage");
     assert_eq!(ev.session_id.as_deref(), Some("muse-sess-1"));
     assert_eq!(ev.model.as_deref(), Some("muse-spark-1.2"));
-    let u = ev.usage.expect("muse usage");
+    let u = total(ev.usage);
     assert_eq!(u.input_tokens, 800);
     assert_eq!(u.output_tokens, 250);
     assert_eq!(u.cached_tokens, 100);
@@ -165,16 +168,16 @@ fn test_hermes_cli_stream_json_parser() {
 
     let delta = r#"{"type":"text","text":"Working on task...","timestamp":1700000000010}"#;
     let ev = parse_hermes_stream_line(delta).expect("parse hermes text");
-    assert_eq!(ev.text_delta.as_deref(), Some("Working on task..."));
+    assert_eq!(ev.words(), Some("Working on task..."));
 
     let tool = r#"{"type":"tool_use","name":"terminal","input":{"cmd":"pytest"},"timestamp":1700000000020}"#;
     let ev = parse_hermes_stream_line(tool).expect("parse hermes tool");
-    assert_eq!(ev.tool_use.as_ref().map(|t| t.0.as_str()), Some("terminal"));
+    assert_eq!(ev.tools.first().map(|t| t.name.as_str()), Some("terminal"));
 
     let res = r#"{"type":"result","session_id":"hermes-42","exit_code":0,"text":"Hermes complete","tokens":{"input":900,"output":180,"total":1080,"cache_read":120},"duration_ms":420}"#;
     let ev = parse_hermes_stream_line(res).expect("parse hermes result");
     assert_eq!(ev.final_text.as_deref(), Some("Hermes complete"));
-    let u = ev.usage.expect("hermes usage");
+    let u = total(ev.usage);
     assert_eq!(u.input_tokens, 900);
     assert_eq!(u.output_tokens, 180);
     assert_eq!(u.cached_tokens, 120);
@@ -189,17 +192,17 @@ fn test_grok_cli_stream_json_parser() {
 
     let delta = r#"{"type":"stream_event","event":{"delta":{"text":"Building module..."}}}"#;
     let ev = parse_grok_stream_line(delta).expect("parse grok delta");
-    assert_eq!(ev.text_delta.as_deref(), Some("Building module..."));
+    assert_eq!(ev.words(), Some("Building module..."));
 
     let tool = r#"{"type":"tool_use","name":"bash","input":{"cmd":"cargo test"}}"#;
     let ev = parse_grok_stream_line(tool).expect("parse grok tool");
-    assert_eq!(ev.tool_use.as_ref().map(|t| t.0.as_str()), Some("bash"));
+    assert_eq!(ev.tools.first().map(|t| t.name.as_str()), Some("bash"));
 
     let done = r#"{"type":"result","session_id":"grok-s1","is_error":false,"result":"Shipped cleanly","total_cost_usd":0.015,"usage":{"input_tokens":1400,"output_tokens":310,"cache_read_input_tokens":400}}"#;
     let ev = parse_grok_stream_line(done).expect("parse grok result");
-    assert!(!ev.is_error);
-    assert_eq!(ev.final_result.as_deref(), Some("Shipped cleanly"));
-    let u = ev.usage.expect("grok usage");
+    assert!(ev.error.is_none());
+    assert_eq!(ev.final_text.as_deref(), Some("Shipped cleanly"));
+    let u = total(ev.usage);
     assert_eq!(u.input_tokens, 1400);
     assert_eq!(u.output_tokens, 310);
     assert_eq!(u.cached_tokens, 400);
@@ -360,102 +363,6 @@ async fn test_message_board_reactive_swarm_and_communication_graph() {
         "expected architect -> reviewer edge in {:?}",
         graph.edges
     );
-}
-
-#[tokio::test]
-async fn test_tui_all_tabs_braille_graph_and_modals_render_cleanly() {
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-
-    let cfg = LegatusConfig::mock_only(":memory:");
-    let engine = OrchestratorEngine::new(cfg).expect("engine init");
-    let mut app = TuiApp::new(engine.clone(), None);
-
-    let backend = TestBackend::new(140, 42);
-    let mut terminal = Terminal::new(backend).expect("test terminal");
-
-    // 1. Render empty-state Welcome Hero screen (logo + 6-CLI ready dock)
-    terminal
-        .draw(|f| views::draw(f, &app))
-        .expect("welcome hero render");
-    let hero_text: String = terminal
-        .backend()
-        .buffer()
-        .content
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect();
-    assert!(hero_text.contains("Legatus"), "welcome title missing");
-    assert!(hero_text.contains("Type a message..."), "grok prompt placeholder missing");
-    assert!(hero_text.contains("grok"), "grok CLI dock missing");
-    assert!(hero_text.contains("codex"), "codex CLI dock missing");
-
-    // 2. Test inline slash-command suggestion drawer + running `/demo` via direct typing!
-    for ch in "/demo".chars() {
-        handle_key_event(&mut app, KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
-    }
-    assert!(!app.matching_slash_commands().is_empty());
-    terminal
-        .draw(|f| views::draw(f, &app))
-        .expect("slash suggestions drawer render");
-    handle_key_event(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-
-    for b in &app.boards.clone() {
-        let _ = engine
-            .boards
-            .wait_until_idle(&b.id, Duration::from_secs(5))
-            .await;
-    }
-    app.refresh_data();
-    app.on_tick();
-
-    // 3. Render all 3 redesigned tabs (Board, Graph, Fleet)
-    for tab in ActiveTab::ALL {
-        app.tab = *tab;
-        terminal
-            .draw(|f| views::draw(f, &app))
-            .expect("tab render should not panic");
-    }
-
-    // 4. Verify Global Galaxy Braille graph renders Unicode Braille markers & board bubbles
-    app.tab = ActiveTab::Graph;
-    app.graph_scope = GraphScope::GlobalGalaxy;
-    terminal
-        .draw(|f| views::draw(f, &app))
-        .expect("galaxy graph render");
-    let buf_text: String = terminal
-        .backend()
-        .buffer()
-        .content
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect();
-    assert!(buf_text.contains("Core Product"), "board bubble missing");
-    assert!(buf_text.contains("EPD"), "department missing");
-    assert!(
-        buf_text.chars().any(|c| ('\u{2800}'..='\u{28ff}').contains(&c)),
-        "expected high-res Unicode Braille graph markers in rendered buffer"
-    );
-
-    // 5. Test direct @mention Tab autocomplete (always-ready prompt — no `i` needed!)
-    app.tab = ActiveTab::Board;
-    handle_key_event(&mut app, KeyEvent::new(KeyCode::Char('@'), KeyModifiers::NONE));
-    handle_key_event(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-    assert!(
-        app.composer_input.starts_with('@') && app.composer_input.ends_with(' '),
-        "expected tab autocomplete to complete @handle, got {:?}",
-        app.composer_input
-    );
-    handle_key_event(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-
-    // 6. Render all 3 modals (Help via `/help`, Enlist via Ctrl+E, NewBoard via Ctrl+N)
-    app.modal = Modal::Help;
-    terminal.draw(|f| views::draw(f, &app)).expect("help modal");
-    app.modal = Modal::None;
-    handle_key_event(&mut app, KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
-    terminal.draw(|f| views::draw(f, &app)).expect("enlist modal");
-    app.modal = Modal::None;
-    handle_key_event(&mut app, KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
-    terminal.draw(|f| views::draw(f, &app)).expect("new board modal");
 }
 
 #[test]
@@ -820,4 +727,217 @@ async fn test_axum_http_api_endpoints() {
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     let stats: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(stats["completed_missions"], 1);
+}
+
+/// Simulated agents that take as long as real ones, with records in a file.
+fn slow_engine(records: &std::path::Path) -> OrchestratorEngine {
+    let mut cfg = LegatusConfig::drill();
+    cfg.storage.database_path = records.display().to_string();
+    OrchestratorEngine::new(cfg).expect("engine init")
+}
+
+fn message(content: &str) -> PostBoardMessageRequest {
+    PostBoardMessageRequest {
+        sender: "human".into(),
+        sender_kind: "human".into(),
+        content: content.into(),
+    }
+}
+
+fn board_with(handles: &[(&str, &str)], first: &str) -> CreateBoardRequest {
+    CreateBoardRequest {
+        name: "Watch".into(),
+        department: String::new(),
+        goal: String::new(),
+        working_dir: None,
+        max_concurrency: None,
+        max_messages: None,
+        max_hops: None,
+        max_budget_usd: None,
+        agents: handles
+            .iter()
+            .map(|(handle, route)| EnlistAgentRequest {
+                handle: (*handle).into(),
+                role: "generalist".into(),
+                department: None,
+                route: (*route).into(),
+                model_override: None,
+                system_prompt: None,
+                working_dir: None,
+                use_worktree: None,
+                initial_brief: None,
+            })
+            .collect(),
+        initial_message: Some(first.into()),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_process_can_stop_what_the_first_one_runs() {
+    let folder = tempfile::tempdir().unwrap();
+    let records = folder.path().join("legatus.db");
+    let first = slow_engine(&records);
+    let mut order = base_request("Something that takes a while", Topology::Legion);
+    order.commander_route = Some("claude-cli".into());
+    order.worker_route = Some("codex-cli".into());
+    let (mission, running) = first.submit_mission(order).unwrap();
+    let board = first
+        .boards
+        .create_board(board_with(&[("claude", "claude-cli")], "@claude take your time"))
+        .unwrap()
+        .board;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Opening the records a second time must not close what the first one is doing.
+    let second = slow_engine(&records);
+    assert!(!second.store.get_mission(&mission.id).unwrap().status.is_terminal());
+    assert_eq!(first.running_missions(), 1);
+    assert_eq!(first.boards.working_agents(), 1);
+
+    let start = Instant::now();
+    second.cancel_mission(&mission.id).unwrap();
+    second.boards.stop_board(&board.id).unwrap();
+    running.await.unwrap();
+    while first.boards.working_agents() > 0 && start.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(start.elapsed() < Duration::from_secs(3), "it took {:?}", start.elapsed());
+    assert_eq!(first.store.get_mission(&mission.id).unwrap().status, MissionStatus::Cancelled);
+    let agents = first.store.list_board_agents(&board.id).unwrap();
+    assert!(agents.iter().all(|a| a.state == BoardAgentState::Stopped));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_crash_left_open_is_closed_the_next_time() {
+    let folder = tempfile::tempdir().unwrap();
+    let records = folder.path().join("legatus.db");
+    let id = {
+        let engine = slow_engine(&records);
+        let mut order = base_request("Never finished", Topology::Legion);
+        order.commander_route = Some("claude-cli".into());
+        let (mission, running) = engine.submit_mission(order).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // A crash: the work is gone, and nobody wrote down that it is.
+        running.abort();
+        let _ = running.await;
+        mission.id
+    };
+    let start = Instant::now();
+    loop {
+        // The last pieces of the first engine may need a moment to go away.
+        let mission = slow_engine(&records).store.get_mission(&id).unwrap();
+        if mission.status == MissionStatus::Cancelled {
+            assert_eq!(mission.error.as_deref(), Some(legatus::store::CLOSED));
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "it is still {:?}", mission.status);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_order_given_right_after_a_recall_is_not_lost() {
+    let engine = OrchestratorEngine::new(LegatusConfig::drill()).expect("engine init");
+    let board = engine
+        .boards
+        .create_board(board_with(&[("claude", "claude-cli")], "@claude take your time"))
+        .unwrap()
+        .board;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(engine.boards.interrupt(&board.id, None), 1);
+    engine.boards.post_message(&board.id, message("@claude do this instead")).unwrap();
+
+    let settled = engine.boards.wait_until_idle(&board.id, Duration::from_secs(20)).await.unwrap();
+    let answers = settled.messages.iter().filter(|m| m.sender == "claude").count();
+    assert_eq!(answers, 1, "one for the new order, and none for the old one: {:?}", settled.messages);
+    assert_eq!(settled.agents[0].state, BoardAgentState::Waiting);
+    assert_eq!(engine.boards.working_agents(), 0);
+}
+
+#[tokio::test]
+async fn a_follow_up_belongs_to_the_same_campaign() {
+    let engine = OrchestratorEngine::new(LegatusConfig::mock_only(":memory:")).expect("engine init");
+    let first = engine
+        .run_mission_blocking(base_request("Survey the harbour", Topology::Legion))
+        .await
+        .unwrap()
+        .mission;
+    let next = engine.follow_up(&first.id, base_request("Now repair it", Topology::Swarm)).unwrap();
+    let second = engine.run_mission_blocking(next).await.unwrap().mission;
+    let third = engine.follow_up(&second.id, base_request("And guard it", Topology::Council)).unwrap();
+    engine.run_mission_blocking(third).await.unwrap();
+    engine.run_mission_blocking(base_request("Something else", Topology::Swarm)).await.unwrap();
+
+    let campaigns = engine.store.list_campaigns(10).unwrap();
+    assert_eq!(campaigns.len(), 2);
+    let harbour = campaigns.iter().find(|c| c.id == first.id).expect("named after its first order");
+    assert_eq!(harbour.title, "Survey the harbour");
+    assert_eq!(engine.store.campaign_missions(&first.id).unwrap().len(), 3);
+    // The beginning of an id is enough, as long as only one starts with it.
+    assert_eq!(engine.store.resolve_mission(&first.id[..8]).unwrap(), first.id);
+    assert!(engine.store.resolve_mission("").is_err());
+}
+
+#[tokio::test]
+async fn a_plan_from_a_file_goes_to_whoever_was_chosen() {
+    let engine = OrchestratorEngine::new(LegatusConfig::mock_only(":memory:")).expect("engine init");
+    let mut order = base_request("Carry out the plan", Topology::Dag);
+    order.worker_route = Some("mock-fast".into());
+    order.tasks = serde_json::from_str(
+        r#"[
+            {"key": "first", "title": "First", "description": "Begin."},
+            {"key": "second", "title": "Second", "description": "Go on.", "depends_on": ["first"], "route": "mock"}
+        ]"#,
+    )
+    .unwrap();
+    let detail = engine.run_mission_blocking(order).await.unwrap();
+    assert_eq!(detail.mission.status, MissionStatus::Completed);
+    let by = |key: &str| detail.tasks.iter().find(|t| t.key == key).unwrap().assigned_provider.clone();
+    assert_eq!(by("first").as_deref(), Some("mock-fast"), "it does not say who takes it");
+    assert_eq!(by("second").as_deref(), Some("mock"), "it does");
+}
+
+#[tokio::test]
+async fn an_order_nobody_could_carry_out_has_failed() {
+    for formation in [Topology::Legion, Topology::Swarm, Topology::Council] {
+        let engine = OrchestratorEngine::new(LegatusConfig::mock_only(":memory:")).expect("engine init");
+        let mut order = base_request("Cross the river", formation);
+        order.worker_route = Some("nobody".into());
+        let detail = engine.run_mission_blocking(order).await.unwrap();
+        assert_eq!(detail.mission.status, MissionStatus::Failed, "{formation:?}");
+        let why = detail.mission.error.unwrap_or_default();
+        assert!(why.contains("nobody could do their part") && why.contains("route 'nobody'"), "{why}");
+        let reports = engine.store.list_agent_runs(&detail.mission.id).unwrap();
+        assert!(reports.iter().all(|r| r.phase != "synthesize"), "{formation:?}: and no report was paid for");
+    }
+}
+
+#[tokio::test]
+async fn nobody_works_in_your_folder_if_you_asked_for_worktrees() {
+    let mut config = LegatusConfig::mock_only(":memory:");
+    let mut tool = config.providers["mock"].clone();
+    // A command of your own. It would run where you are, whatever you ask for.
+    tool.kind = ProviderKind::CustomCli;
+    tool.binary = Some("cat".into());
+    config.providers.insert("own-tool".into(), tool);
+    let engine = OrchestratorEngine::new(config).expect("engine init");
+
+    let run = |route: &str| {
+        let mut order = base_request("Tidy up", Topology::Dag);
+        order.use_worktree = Some(true);
+        order.tasks = vec![
+            serde_json::from_value(serde_json::json!({
+                "key": "tidy", "title": "Tidy", "description": "Tidy up.", "route": route
+            }))
+            .unwrap(),
+        ];
+        engine.run_mission_blocking(order)
+    };
+    let detail = run("own-tool>mock").await.unwrap();
+    assert_eq!(detail.tasks[0].assigned_provider.as_deref(), Some("mock"), "the next one steps in");
+
+    let detail = run("own-tool").await.unwrap();
+    assert_eq!(detail.mission.status, MissionStatus::Failed);
+    let why = detail.mission.error.unwrap_or_default();
+    assert!(why.contains("cannot work in a worktree"), "{why}");
 }

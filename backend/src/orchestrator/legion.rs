@@ -1,7 +1,7 @@
-use crate::error::Result;
+use crate::error::{LegatusError, Result};
 use crate::models::{
     AgentRun, Mission, MissionPlan, MissionStatus, SwarmEvent, SwarmEventKind, TaskNode,
-    TaskNodeSpec,
+    TaskNodeSpec, TaskStatus,
 };
 use crate::orchestrator::dag::{self, DagRunContext};
 use crate::orchestrator::prompts;
@@ -53,11 +53,18 @@ pub async fn run_legion(
         working_dir: mission.working_dir.clone(),
         use_worktree: Some(false),
         resume_session_id: None,
+        resume_provider: None,
+        fresh_prompt: None,
         json_schema: Some(prompts::planner_json_schema()),
         max_tokens: Some(4096),
         temperature: Some(0.2),
         max_budget_usd: None,
-        stream_sink: None,
+        stream_sink: Some(dag::make_stream_sink(
+            ctx.events.clone(),
+            mission.id.clone(),
+            None,
+            "commander:planner".to_string(),
+        )),
         cancel: ctx.cancel.clone(),
     };
 
@@ -162,6 +169,7 @@ pub async fn run_legion(
             "tasks": plan.tasks.iter().map(|t| json!({
                 "key": t.key,
                 "title": t.title,
+                "description": t.description,
                 "route": t.route,
                 "depends_on": t.depends_on,
             })).collect::<Vec<_>>(),
@@ -187,7 +195,7 @@ pub async fn run_legion(
     let nodes: Vec<TaskNode> = plan
         .tasks
         .into_iter()
-        .map(|spec| TaskNode::from_spec(&mission.id, spec))
+        .map(|spec| dag::node(mission, spec))
         .collect();
     let completed_tasks = dag::execute_dag(mission, nodes, ctx.clone()).await?;
 
@@ -201,6 +209,13 @@ pub async fn synthesize_mission(
     completed_tasks: &[TaskNode],
     ctx: &DagRunContext,
 ) -> Result<String> {
+    // Nobody should be paid to report that nothing was done, and it has not been done well.
+    let done = |t: &TaskNode| t.status == TaskStatus::Completed;
+    if !completed_tasks.iter().any(done) && !ctx.cancel.is_cancelled() {
+        let why = completed_tasks.iter().find(|t| t.status == TaskStatus::Failed);
+        let why = why.and_then(|t| Some(format!(". {}: {}", t.key, t.error.as_deref()?))).unwrap_or_default();
+        return Err(LegatusError::Internal(format!("nobody could do their part{why}")));
+    }
     ctx.store
         .update_mission_status(&mission.id, MissionStatus::Synthesizing, None, None)?;
     ctx.events.emit(
@@ -230,11 +245,18 @@ pub async fn synthesize_mission(
         working_dir: mission.working_dir.clone(),
         use_worktree: Some(false),
         resume_session_id: None,
+        resume_provider: None,
+        fresh_prompt: None,
         json_schema: None,
         max_tokens: Some(4096),
         temperature: Some(0.3),
         max_budget_usd: None,
-        stream_sink: None,
+        stream_sink: Some(dag::make_stream_sink(
+            ctx.events.clone(),
+            mission.id.clone(),
+            None,
+            "commander:synthesizer".to_string(),
+        )),
         cancel: ctx.cancel.clone(),
     };
 

@@ -1,8 +1,10 @@
 pub mod agy_cli;
 pub mod anthropic;
 pub mod claude_cli;
+pub mod cli;
 pub mod codex_cli;
 pub mod custom_cli;
+pub mod drill;
 pub mod gemini;
 pub mod grok_cli;
 pub mod hermes_cli;
@@ -10,6 +12,8 @@ pub mod mock;
 pub mod muse_cli;
 pub mod ollama;
 pub mod openai;
+pub mod opencode_cli;
+pub mod tool;
 
 use crate::config::{LegatusConfig, ProviderConfig, ProviderKind};
 use crate::error::Result;
@@ -21,12 +25,22 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-/// Live telemetry event emitted during a provider/CLI invocation.
+/// What an agent is doing right now.
 #[derive(Debug, Clone)]
 pub enum StreamSignal {
-    SessionStarted(String),
+    /// The session can be carried on later, by this provider only.
+    SessionStarted { id: String, provider: String },
+    /// The model that is really answering, once the CLI has said so.
+    Model(String),
+    /// The next words of its message.
     TextDelta(String),
-    ToolUse { name: String, summary: String },
+    /// Reasoning. Empty when the CLI only says that it is thinking.
+    Thinking(String),
+    ToolStarted { id: String, name: String, summary: String },
+    /// `summary` is empty unless the CLI only described the call at the end.
+    ToolFinished { id: String, summary: String, ok: bool, output: String },
+    /// The attempt failed or was stopped. It is not going to finish what it was saying.
+    BrokenOff,
     Log(String),
 }
 
@@ -43,6 +57,11 @@ pub struct BackendRequest {
     pub working_dir: Option<String>,
     pub use_worktree: Option<bool>,
     pub resume_session_id: Option<String>,
+    /// Which provider that session belongs to. No other one can carry it on.
+    pub resume_provider: Option<String>,
+    /// What to send when the session cannot be carried on, because another provider has
+    /// taken over. It has to stand on its own. Without it, `prompt` is sent.
+    pub fresh_prompt: Option<String>,
     /// Optional JSON Schema for structured output (e.g. planner DAG or critic verdict).
     pub json_schema: Option<Value>,
     pub max_tokens: Option<u32>,
@@ -77,7 +96,7 @@ pub struct BackendResponse {
     pub raw_metadata: Value,
 }
 
-/// Runtime availability & capability status reported by `legatus doctor` and `/api/v1/providers`.
+/// Runtime availability & capability status reported by `legatus muster` and `/api/v1/providers`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderStatus {
     pub name: String,
@@ -96,16 +115,7 @@ pub trait ModelBackend: Send + Sync {
     fn kind(&self) -> ProviderKind;
     fn default_model(&self) -> Option<&str>;
     fn is_cli_agent(&self) -> bool {
-        matches!(
-            self.kind(),
-            ProviderKind::GrokCli
-                | ProviderKind::ClaudeCli
-                | ProviderKind::CodexCli
-                | ProviderKind::AgyCli
-                | ProviderKind::MuseCli
-                | ProviderKind::HermesCli
-                | ProviderKind::CustomCli
-        )
+        self.kind().is_cli()
     }
 
     /// Fast, non-billable readiness probe (e.g. binary in PATH, API key present).
@@ -130,7 +140,7 @@ pub struct RegisteredBackend {
 impl ProviderRegistry {
     pub fn from_config(cfg: &LegatusConfig) -> Self {
         let http = reqwest::Client::builder()
-            .user_agent("legatus-orchestrator/0.1")
+            .user_agent(concat!("legatus/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -155,6 +165,9 @@ impl ProviderRegistry {
                 ProviderKind::HermesCli => {
                     Arc::new(hermes_cli::HermesCliBackend::new(name.clone(), pcfg.clone()))
                 }
+                ProviderKind::OpencodeCli => {
+                    Arc::new(opencode_cli::OpenCodeCliBackend::new(name.clone(), pcfg.clone()))
+                }
                 ProviderKind::CustomCli => {
                     Arc::new(custom_cli::CustomCliBackend::new(name.clone(), pcfg.clone()))
                 }
@@ -178,6 +191,9 @@ impl ProviderRegistry {
                     pcfg.clone(),
                     http.clone(),
                 )),
+                ProviderKind::Drill => {
+                    Arc::new(drill::DrillBackend::new(name.clone(), pcfg.clone()))
+                }
                 ProviderKind::Mock => {
                     Arc::new(mock::MockBackend::new(name.clone(), pcfg.clone()))
                 }

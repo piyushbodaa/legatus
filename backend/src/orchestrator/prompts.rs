@@ -8,7 +8,7 @@ Your duty is to decompose a complex mission objective into an optimal, paralleli
 Rules:
 1. Return ONLY a valid JSON object matching the required schema (no markdown prose outside JSON).
 2. Break the mission into 2 to 8 focused, concrete, actionable tasks that maximize safe parallelism.
-3. Each task MUST have a unique snake_case `key`, clear `title`, detailed `description`, `role`, `route` (use "centurion" for complex architectural/integration tasks or "legionnaire" for parallel worker tasks), `depends_on` (array of upstream task keys), `verification_criteria`, and integer `priority`.
+3. Each task MUST have a unique `key` of one or two lowercase words joined by `_` that says what it covers, because it is shown as the agent's name (such as `tests` or `login_form`), a clear `title`, detailed `description`, `role`, `route` (use "centurion" for complex architectural/integration tasks or "legionnaire" for parallel worker tasks), `depends_on` (array of upstream task keys), `verification_criteria`, and integer `priority`.
 4. Ensure `depends_on` references ONLY keys defined in `tasks` and forms NO cycles.
 5. Make task descriptions completely self-contained so an independent AI agent (e.g. Claude Code CLI, Codex CLI, or an LLM worker) can execute them cleanly."#
         .to_string()

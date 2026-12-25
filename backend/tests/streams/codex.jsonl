@@ -1,0 +1,9 @@
+{"type":"thread.started","thread_id":"id-1"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"I’ll run `ls` first.","phase":"commentary"}}
+{"type":"item.started","item":{"id":"item_1","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_2","type":"command_execution","command":"/usr/bin/bash -lc ls","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_2","type":"command_execution","command":"/usr/bin/bash -lc ls","aggregated_output":"hello.txt\n","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_1","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"Roman legions were highly disciplined military formations whose rigorous training, sophisticated tactics, engineering skills, and organizational efficiency enabled Rome to conquer and control vast territories across Europe, Africa, and Asia.","phase":"final_answer"}}
+{"type":"turn.completed","usage":{"input_tokens":32935,"cached_input_tokens":22320,"cache_write_input_tokens":0,"output_tokens":80,"reasoning_output_tokens":0}}
