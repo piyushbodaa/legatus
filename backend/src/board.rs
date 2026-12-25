@@ -8,7 +8,7 @@ use crate::models::{
 };
 use crate::orchestrator::dag::make_stream_sink;
 use crate::providers::{BackendRequest, StreamSignal, StreamSink};
-use crate::router::{BudgetGuard, ModelRouter};
+use crate::router::ModelRouter;
 use crate::store::Store;
 use chrono::Utc;
 use parking_lot::Mutex;
@@ -29,17 +29,16 @@ struct AgentSlot {
 
 struct BoardRuntime {
     semaphore: Arc<Semaphore>,
-    budget: BudgetGuard,
     board_cancel: CancellationToken,
 }
 
 /// Reactive **Agent Swarm x Message Board** Actor Engine.
 ///
 /// Persistent agents backed by `codex-cli`, `claude-cli`, `agy-cli`, `muse-cli`, `hermes-cli`,
-/// or HTTP/mock providers sit asleep (`waiting`) on shared message boards costing $0 until
-/// `@mentioned` by a human or another agent. Each agent keeps its own CLI session/thread ID,
+/// `grok-cli`, `opencode-cli`, or mock providers sit asleep (`waiting`) on shared message boards
+/// until `@mentioned` by a human or another agent. Each agent keeps its own CLI session/thread ID,
 /// reads only unread delta messages, posts replies back to the board, and wakes downstream
-/// `@mentioned` peers with loop-depth & budget safety guards.
+/// `@mentioned` peers with loop-depth safety guards.
 #[derive(Clone)]
 pub struct BoardEngine {
     config: Arc<LegatusConfig>,
@@ -67,18 +66,13 @@ impl BoardEngine {
         }
     }
 
-    fn ensure_board_runtime(&self, board: &SwarmBoard) -> (Arc<Semaphore>, BudgetGuard, CancellationToken) {
+    fn ensure_board_runtime(&self, board: &SwarmBoard) -> (Arc<Semaphore>, CancellationToken) {
         let mut map = self.runtimes.lock();
         let entry = map.entry(board.id.clone()).or_insert_with(|| BoardRuntime {
             semaphore: Arc::new(Semaphore::new(board.max_concurrency.max(1))),
-            budget: BudgetGuard::with_spent(board.max_budget_usd, board.usage.cost_usd),
             board_cancel: CancellationToken::new(),
         });
-        (
-            entry.semaphore.clone(),
-            entry.budget.clone(),
-            entry.board_cancel.clone(),
-        )
+        (entry.semaphore.clone(), entry.board_cancel.clone())
     }
 
     pub fn create_board(&self, req: CreateBoardRequest) -> Result<BoardDetail> {
@@ -104,9 +98,6 @@ impl BoardEngine {
                 .clamp(1, self.config.orchestrator.max_global_concurrency.max(1)),
             max_messages: req.max_messages.unwrap_or(500).max(1),
             max_hops: req.max_hops.unwrap_or(8).clamp(1, 64),
-            max_budget_usd: req
-                .max_budget_usd
-                .unwrap_or(self.config.orchestrator.default_max_budget_usd),
             message_count: 0,
             usage: UsageStats::default(),
             created_at: now,
@@ -435,7 +426,7 @@ impl BoardEngine {
         let engine = self.clone();
         let board_id = board.id.clone();
         let handle = handle.to_string();
-        let (sem, budget, board_cancel) = self.ensure_board_runtime(board);
+        let (sem, board_cancel) = self.ensure_board_runtime(board);
 
         tokio::spawn(async move {
             // Ensures a panic inside the worker never leaves `slot.running = true` forever.
@@ -629,7 +620,6 @@ impl BoardEngine {
                     json_schema: None,
                     max_tokens: None,
                     temperature: None,
-                    max_budget_usd: None,
                     stream_sink: Some(sink),
                     cancel: turn_cancel.clone(),
                 };
@@ -643,7 +633,6 @@ impl BoardEngine {
                         &agent.route,
                         req,
                         timeout_secs,
-                        Some(&budget),
                     )
                     .await;
 

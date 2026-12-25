@@ -119,13 +119,12 @@ impl TaskStatus {
     }
 }
 
-/// Token & cost telemetry returned by CLI agents and API providers.
+/// Token telemetry returned by CLI agents.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UsageStats {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_tokens: u64,
-    pub cost_usd: f64,
     pub num_turns: u32,
 }
 
@@ -134,7 +133,6 @@ impl UsageStats {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.cached_tokens = self.cached_tokens.saturating_add(other.cached_tokens);
-        self.cost_usd += other.cost_usd;
         self.num_turns = self.num_turns.saturating_add(other.num_turns);
     }
 
@@ -244,9 +242,6 @@ pub struct CreateMissionRequest {
     /// Maximum revision cycles per task if critic rejects output.
     #[serde(default)]
     pub max_revisions: Option<u32>,
-    /// Maximum USD budget for this mission (0 or None = server default / unlimited).
-    #[serde(default)]
-    pub max_budget_usd: Option<f64>,
     /// Per-agent timeout override in seconds.
     #[serde(default)]
     pub task_timeout_secs: Option<u64>,
@@ -288,7 +283,6 @@ pub struct Mission {
     pub max_concurrency: usize,
     pub enable_critic: bool,
     pub max_revisions: u32,
-    pub max_budget_usd: f64,
     pub final_output: Option<String>,
     pub error: Option<String>,
     pub usage: UsageStats,
@@ -407,7 +401,7 @@ pub struct AgentMessage {
     pub created_at: DateTime<Utc>,
 }
 
-/// Real-time telemetry event streamed over SSE, WebSocket, and CLI live view.
+/// Real-time telemetry event streamed to the terminal interface and CLI live view.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SwarmEvent {
     pub id: String,
@@ -500,7 +494,7 @@ impl SwarmEvent {
     }
 }
 
-/// Full mission snapshot returned by `GET /api/v1/missions/{id}`.
+/// Full mission snapshot with tasks, runs, blackboard, and messages.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MissionDetail {
     pub mission: Mission,
@@ -605,7 +599,6 @@ pub struct SwarmBoard {
     pub max_concurrency: usize,
     pub max_messages: u64,
     pub max_hops: u32,
-    pub max_budget_usd: f64,
     pub message_count: u64,
     pub usage: UsageStats,
     pub created_at: DateTime<Utc>,
@@ -694,8 +687,6 @@ pub struct CreateBoardRequest {
     #[serde(default)]
     pub max_hops: Option<u32>,
     #[serde(default)]
-    pub max_budget_usd: Option<f64>,
-    #[serde(default)]
     pub agents: Vec<EnlistAgentRequest>,
     /// Optional opening message posted to the board immediately after enlisting agents.
     #[serde(default)]
@@ -749,7 +740,6 @@ pub struct GraphBoardNode {
     pub agent_count: usize,
     pub working_agents: usize,
     pub message_count: u64,
-    pub cost_usd: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -764,7 +754,6 @@ pub struct GraphAgentNode {
     pub state: BoardAgentState,
     pub messages_sent: u64,
     pub messages_received: u64,
-    pub cost_usd: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -792,5 +781,4 @@ pub struct GraphTotals {
     pub waiting_agents: usize,
     pub total_messages: u64,
     pub total_edges: usize,
-    pub total_cost_usd: f64,
 }

@@ -74,9 +74,6 @@ fn facts(app: &App, area: Rect, buf: &mut Buffer) {
     if tokens > 0 {
         parts.push((format!("{} tokens", amount(tokens)), theme::DIM));
     }
-    if agent.usage.cost_usd > 0.0 {
-        parts.push((format!("${:.2}", agent.usage.cost_usd), theme::DIM));
-    }
 
     let room = area.width as usize;
     let title = fit(&agent.title, room / 2);

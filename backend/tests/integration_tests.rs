@@ -1,13 +1,9 @@
-use axum::body::Body;
-use axum::http::{Request, StatusCode};
-use http_body_util::BodyExt;
-use legatus::api::build_router;
 use legatus::board::extract_mentions;
 use legatus::config::{LegatusConfig, LoadBalanceStrategy, ProviderConfig, ProviderKind, RouteConfig};
 use legatus::models::{
     BoardAgentState, BoardDetail, CreateBoardRequest, CreateMissionRequest, EnlistAgentRequest,
-    MissionDetail, MissionStatus, PostBoardMessageRequest, SwarmGraph, TaskNodeSpec, TaskStatus,
-    Topology, UsageStats,
+    MissionStatus, PostBoardMessageRequest, SwarmGraph, TaskNodeSpec, TaskStatus, Topology,
+    UsageStats,
 };
 use legatus::orchestrator::OrchestratorEngine;
 use legatus::orchestrator::dag::validate_dag;
@@ -22,7 +18,6 @@ use legatus::providers::{BackendRequest, ModelBackend};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
-use tower::ServiceExt;
 
 fn base_request(objective: &str, topology: Topology) -> CreateMissionRequest {
     CreateMissionRequest {
@@ -38,7 +33,6 @@ fn base_request(objective: &str, topology: Topology) -> CreateMissionRequest {
         council_rounds: None,
         enable_critic: false,
         max_revisions: Some(2),
-        max_budget_usd: None,
         task_timeout_secs: Some(30),
         use_worktree: None,
         allow_dynamic_spawning: false,
@@ -78,7 +72,6 @@ fn test_claude_cli_stream_json_parser() {
     assert_eq!(u.output_tokens, 450);
     assert_eq!(u.cached_tokens, 300);
     assert_eq!(u.num_turns, 3);
-    assert!((u.cost_usd - 0.0425).abs() < 1e-6);
 
     let result_err = r#"{"type":"result","subtype":"error_max_turns","is_error":true,"result":"Rate limit 429 exceeded"}"#;
     let ev = parse_claude_stream_line(result_err).expect("should parse error result");
@@ -257,7 +250,6 @@ fn test_board_mention_extraction() {
 async fn test_message_board_reactive_swarm_and_communication_graph() {
     let cfg = LegatusConfig::mock_only(":memory:");
     let engine = OrchestratorEngine::new(cfg).expect("engine init");
-    let app = build_router(engine.clone());
 
     // Create a persistent Message Board with 3 enlisted agents and an opening @mention!
     let created = engine
@@ -270,7 +262,6 @@ async fn test_message_board_reactive_swarm_and_communication_graph() {
             max_concurrency: Some(8),
             max_messages: Some(50),
             max_hops: Some(3),
-            max_budget_usd: None,
             agents: vec![
                 EnlistAgentRequest {
                     handle: "architect".into(),
@@ -322,7 +313,7 @@ async fn test_message_board_reactive_swarm_and_communication_graph() {
         "expected cascading board messages, got {}",
         settled.messages.len()
     );
-    // All agents must return to `waiting` (costing $0 when idle)
+    // All agents must return to `waiting` when idle
     assert!(
         settled
             .agents
@@ -333,19 +324,8 @@ async fn test_message_board_reactive_swarm_and_communication_graph() {
     assert!(settled.agents.iter().all(|a| a.session_id.is_some()));
     assert!(settled.agents.iter().all(|a| a.messages_sent >= 1));
 
-    // Verify Replit-style global communication graph endpoint `/api/v1/graph`
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/graph")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let graph: SwarmGraph = serde_json::from_slice(&body).unwrap();
+    // Verify global communication graph across boards
+    let graph: SwarmGraph = engine.boards.graph(None).expect("graph build");
     assert_eq!(graph.totals.total_boards, 1);
     assert_eq!(graph.totals.total_agents, 3);
     assert_eq!(graph.totals.waiting_agents, 3);
@@ -583,13 +563,12 @@ async fn test_router_automatic_failover_and_circuit_breaker() {
     let mut cfg = LegatusConfig::mock_only(":memory:");
     // Add a broken custom CLI provider before mock in a custom route
     cfg.providers.insert(
-        "bad-openai".into(),
+        "bad-cli".into(),
         ProviderConfig {
-            kind: ProviderKind::OpenAi,
+            kind: ProviderKind::CustomCli,
             enabled: true,
-            base_url: Some("http://127.0.0.1:9".into()),
-            api_key: Some("dummy-key".into()),
-            model: Some("fake-model".into()),
+            binary: Some("false".into()),
+            stdin_prompt: false,
             max_concurrency: 4,
             ..Default::default()
         },
@@ -597,9 +576,9 @@ async fn test_router_automatic_failover_and_circuit_breaker() {
     cfg.routes.insert(
         "resilient".into(),
         RouteConfig {
-            description: "fails over from bad-openai to mock".into(),
+            description: "fails over from bad-cli to mock".into(),
             load_balance: LoadBalanceStrategy::Priority,
-            targets: vec!["bad-openai".into(), "mock".into()],
+            targets: vec!["bad-cli".into(), "mock".into()],
             max_retries: 0,
         },
     );
@@ -644,94 +623,6 @@ async fn test_router_automatic_failover_and_circuit_breaker() {
     );
 }
 
-#[tokio::test]
-async fn test_axum_http_api_endpoints() {
-    let cfg = LegatusConfig::mock_only(":memory:");
-    let engine = OrchestratorEngine::new(cfg).expect("engine init");
-    let app = build_router(engine);
-
-    // 1. GET /health
-    let resp = app
-        .clone()
-        .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let health_json: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(health_json["status"], "ok");
-
-    // 2. GET /api/v1/providers
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/providers")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-
-    // 3. POST /api/v1/missions?wait=true
-    let payload = json!({
-        "objective": "Design a zero-downtime deployment pipeline",
-        "topology": "swarm",
-        "swarm_size": 4,
-        "commander_route": "commander",
-        "worker_route": "legionnaire"
-    });
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/missions?wait=true")
-                .header("content-type", "application/json")
-                .body(Body::from(payload.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let detail: MissionDetail = serde_json::from_slice(&body).unwrap();
-    assert_eq!(detail.mission.status, MissionStatus::Completed);
-    assert_eq!(detail.tasks.len(), 4);
-
-    // 4. PUT /api/v1/missions/{id}/blackboard/release_gate
-    let bb_uri = format!("/api/v1/missions/{}/blackboard/release_gate", detail.mission.id);
-    let resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri(&bb_uri)
-                .header("content-type", "application/json")
-                .body(Body::from(json!({"value": "approved", "author": "human"}).to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-
-    // 5. GET /api/v1/stats
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/stats")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let stats: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(stats["completed_missions"], 1);
-}
-
 /// Simulated agents that take as long as real ones, with records in a file.
 fn slow_engine(records: &std::path::Path) -> OrchestratorEngine {
     let mut cfg = LegatusConfig::drill();
@@ -756,7 +647,6 @@ fn board_with(handles: &[(&str, &str)], first: &str) -> CreateBoardRequest {
         max_concurrency: None,
         max_messages: None,
         max_hops: None,
-        max_budget_usd: None,
         agents: handles
             .iter()
             .map(|(handle, route)| EnlistAgentRequest {
@@ -1006,7 +896,6 @@ fn blackboard_render_context_handles_multibyte_utf8_truncation() {
         max_concurrency: 1,
         enable_critic: false,
         max_revisions: 0,
-        max_budget_usd: 0.0,
         final_output: None,
         error: None,
         usage: UsageStats::default(),

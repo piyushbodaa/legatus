@@ -53,7 +53,7 @@ fn tagline(app: &App, room: usize) -> Vec<Span<'static>> {
         return vec![strong(name, theme::BRIGHT), span(format!("  {what}"), theme::SOFT)];
     }
     if app.drill {
-        let what = "The agents are simulated. Nothing is read, changed or paid for.";
+        let what = "The agents are simulated. Nothing is read or changed.";
         return vec![strong("Drill", theme::WARN), span(format!("  {}", fit(what, room.saturating_sub(7))), theme::SOFT)];
     }
     let mut spans = vec![span(fit("Command an army of AI agents.", room), theme::TEXT)];
@@ -74,7 +74,7 @@ fn cohort_name(app: &App, cohort: &Cohort) -> [Span<'static>; 2] {
     }
 }
 
-/// Everyone worth a line. Models behind an API are listed once there is a key for them.
+/// Every cohort at camp.
 fn at_camp(army: &Army) -> Vec<&Cohort> {
     army.cohorts.iter().filter(|c| c.is_agent() || c.ready).collect()
 }
@@ -194,10 +194,6 @@ fn entry(app: &App, campaign: &CampaignSummary, row: usize, line: Rect, buf: &mu
     };
     let seconds = (Utc::now() - campaign.updated_at).num_seconds();
     column(4, vec![span(age(seconds), theme::DIM)], true, buf);
-    if line.width >= 96 {
-        let cost = if campaign.cost_usd > 0.0 { format!("${:.2}", campaign.cost_usd) } else { String::new() };
-        column(7, vec![span(cost, theme::DIM)], true, buf);
-    }
     if line.width >= 72 {
         let who = match (campaign.agents, campaign.working) {
             (0, _) if running => vec![span("planning", theme::SOFT)],

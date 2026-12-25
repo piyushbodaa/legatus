@@ -19,7 +19,7 @@ cargo install --git https://github.com/piyushbodaa/legatus --locked
 legatus
 ```
 
-To look around first, run `legatus drill`. It plays a whole campaign with simulated agents. Nothing is read, changed or paid for.
+To look around first, run `legatus drill`. It plays a whole campaign with simulated agents. Nothing is read or changed.
 
 ## Give an order
 
@@ -83,8 +83,6 @@ Two more ideas come from the same place:
 ## Works with
 
 - **Agent CLIs:** Claude Code (`claude`), Codex (`codex`), Grok Build (`grok`), Antigravity (`agy`), Muse Code (`muse`), Hermes Agent (`hermes`) and OpenCode (`opencode`). Legatus starts the real program with your own sign-in, and never touches your credentials. Any other command that takes a prompt and prints an answer can be added in the settings.
-- **Models through an API:** OpenAI, Anthropic, Gemini and OpenRouter. They can think and write, but not read files or run commands.
-- **Models on your own machine:** Ollama.
 
 Agents work in the folder where you start Legatus, with nobody there to answer their questions. What they may do without asking is up to the settings for each CLI. As they come, agents may edit files and run commands, within the limits of each CLI's own automatic mode. So start from a clean branch, or give each agent a git worktree of its own with `/worktrees`. What they change then stays there until you merge it.
 
@@ -92,7 +90,7 @@ Agents work in the folder where you start Legatus, with nobody there to answer t
 
 | Folder | Contents |
 | --- | --- |
-| [`backend`](backend) | Legatus itself, in Rust. Its [README](backend/README.md) covers every command, the settings and the HTTP API |
+| [`backend`](backend) | Legatus itself, in Rust. Its [README](backend/README.md) covers every command and setting |
 | [`Legatus.piyushbodaa.com`](Legatus.piyushbodaa.com) | The website at [legatus.piyushbodaa.com](https://legatus.piyushbodaa.com) |
 
 ## Run from source

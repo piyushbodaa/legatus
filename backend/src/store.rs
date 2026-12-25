@@ -26,7 +26,6 @@ pub struct SystemStats {
     pub total_agent_runs: u64,
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
-    pub total_cost_usd: f64,
 }
 
 /// One line in the list of everything you have started: a board, or a mission together
@@ -48,7 +47,6 @@ pub struct CampaignSummary {
     pub orders: usize,
     pub messages: u64,
     pub tokens: u64,
-    pub cost_usd: f64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -93,7 +91,7 @@ impl Store {
                 max_concurrency INTEGER NOT NULL,
                 enable_critic INTEGER NOT NULL,
                 max_revisions INTEGER NOT NULL,
-                max_budget_usd REAL NOT NULL,
+                max_budget_usd REAL NOT NULL DEFAULT 0.0,
                 final_output TEXT,
                 error TEXT,
                 input_tokens INTEGER NOT NULL DEFAULT 0,
@@ -214,7 +212,7 @@ impl Store {
                 max_concurrency INTEGER NOT NULL,
                 max_messages INTEGER NOT NULL,
                 max_hops INTEGER NOT NULL,
-                max_budget_usd REAL NOT NULL,
+                max_budget_usd REAL NOT NULL DEFAULT 0.0,
                 message_count INTEGER NOT NULL DEFAULT 0,
                 input_tokens INTEGER NOT NULL DEFAULT 0,
                 output_tokens INTEGER NOT NULL DEFAULT 0,
@@ -344,7 +342,6 @@ impl Store {
                 orders: r.get::<_, i64>("orders")? as usize,
                 messages: board.message_count,
                 tokens: board.usage.input_tokens + board.usage.output_tokens,
-                cost_usd: board.usage.cost_usd,
                 created_at: board.created_at,
                 updated_at: board.updated_at,
             })
@@ -400,7 +397,6 @@ impl Store {
                 campaign.orders += 1;
                 campaign.messages += agents as u64;
                 campaign.tokens += tokens;
-                campaign.cost_usd += mission.usage.cost_usd;
                 if updated_at > campaign.updated_at {
                     campaign.updated_at = updated_at;
                 }
@@ -423,7 +419,6 @@ impl Store {
                 orders: 1,
                 messages: agents as u64,
                 tokens,
-                cost_usd: mission.usage.cost_usd,
                 created_at: mission.created_at,
                 updated_at,
             });
@@ -506,15 +501,15 @@ impl Store {
                 commander_route, worker_route, critic_route,
                 max_concurrency, enable_critic, max_revisions, max_budget_usd,
                 final_output, error,
-                input_tokens, output_tokens, cached_tokens, cost_usd, num_turns,
+                input_tokens, output_tokens, cached_tokens, num_turns,
                 config_json, created_at, started_at, completed_at
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9,
-                ?10, ?11, ?12, ?13,
-                ?14, ?15,
-                ?16, ?17, ?18, ?19, ?20,
-                ?21, ?22, ?23, ?24
+                ?10, ?11, ?12, 0.0,
+                ?13, ?14,
+                ?15, ?16, ?17, ?18,
+                ?19, ?20, ?21, ?22
             )
             "#,
             params![
@@ -530,13 +525,11 @@ impl Store {
                 m.max_concurrency as i64,
                 i32::from(m.enable_critic),
                 m.max_revisions as i64,
-                m.max_budget_usd,
                 m.final_output,
                 m.error,
                 m.usage.input_tokens as i64,
                 m.usage.output_tokens as i64,
                 m.usage.cached_tokens as i64,
-                m.usage.cost_usd,
                 m.usage.num_turns as i64,
                 config_json,
                 m.created_at.to_rfc3339(),
@@ -615,15 +608,13 @@ impl Store {
             SET input_tokens = input_tokens + ?1,
                 output_tokens = output_tokens + ?2,
                 cached_tokens = cached_tokens + ?3,
-                cost_usd = cost_usd + ?4,
-                num_turns = num_turns + ?5
-            WHERE id = ?6
+                num_turns = num_turns + ?4
+            WHERE id = ?5
             "#,
             params![
                 usage.input_tokens as i64,
                 usage.output_tokens as i64,
                 usage.cached_tokens as i64,
-                usage.cost_usd,
                 usage.num_turns as i64,
                 mission_id,
             ],
@@ -667,15 +658,15 @@ impl Store {
                 model_override, depends_on_json, verification_criteria, system_prompt,
                 working_dir, use_worktree, priority, status, attempts, revisions,
                 assigned_provider, assigned_model, session_id, output, critic_feedback,
-                error, input_tokens, output_tokens, cached_tokens, cost_usd, num_turns,
+                error, input_tokens, output_tokens, cached_tokens, num_turns,
                 created_at, started_at, completed_at
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11,
                 ?12, ?13, ?14, ?15, ?16, ?17,
                 ?18, ?19, ?20, ?21, ?22,
-                ?23, ?24, ?25, ?26, ?27, ?28,
-                ?29, ?30, ?31
+                ?23, ?24, ?25, ?26, ?27,
+                ?28, ?29, ?30
             )
             ON CONFLICT(id) DO UPDATE SET
                 status = excluded.status,
@@ -690,7 +681,6 @@ impl Store {
                 input_tokens = excluded.input_tokens,
                 output_tokens = excluded.output_tokens,
                 cached_tokens = excluded.cached_tokens,
-                cost_usd = excluded.cost_usd,
                 num_turns = excluded.num_turns,
                 started_at = excluded.started_at,
                 completed_at = excluded.completed_at
@@ -722,7 +712,6 @@ impl Store {
                 t.usage.input_tokens as i64,
                 t.usage.output_tokens as i64,
                 t.usage.cached_tokens as i64,
-                t.usage.cost_usd,
                 t.usage.num_turns as i64,
                 t.created_at.to_rfc3339(),
                 t.started_at.map(|d| d.to_rfc3339()),
@@ -759,13 +748,13 @@ impl Store {
             INSERT INTO agent_runs (
                 id, mission_id, task_id, agent_name, phase, route, provider, model,
                 session_id, status, duration_ms,
-                input_tokens, output_tokens, cached_tokens, cost_usd, num_turns,
+                input_tokens, output_tokens, cached_tokens, num_turns,
                 output_preview, error, created_at
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                 ?9, ?10, ?11,
-                ?12, ?13, ?14, ?15, ?16,
-                ?17, ?18, ?19
+                ?12, ?13, ?14, ?15,
+                ?16, ?17, ?18
             )
             "#,
             params![
@@ -783,7 +772,6 @@ impl Store {
                 run.usage.input_tokens as i64,
                 run.usage.output_tokens as i64,
                 run.usage.cached_tokens as i64,
-                run.usage.cost_usd,
                 run.usage.num_turns as i64,
                 run.output_preview,
                 run.error,
@@ -1000,14 +988,13 @@ impl Store {
 
     pub fn get_system_stats(&self) -> Result<SystemStats> {
         let conn = self.conn.lock();
-        let (total_missions, running_missions, completed_missions, failed_missions, in_tok, out_tok, cost): (
+        let (total_missions, running_missions, completed_missions, failed_missions, in_tok, out_tok): (
             i64,
             i64,
             i64,
             i64,
             i64,
             i64,
-            f64,
         ) = conn.query_row(
             r#"
             SELECT
@@ -1016,8 +1003,7 @@ impl Store {
                 COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(input_tokens), 0),
-                COALESCE(SUM(output_tokens), 0),
-                COALESCE(SUM(cost_usd), 0.0)
+                COALESCE(SUM(output_tokens), 0)
             FROM missions
             "#,
             [],
@@ -1029,7 +1015,6 @@ impl Store {
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
-                    r.get(6)?,
                 ))
             },
         )?;
@@ -1058,7 +1043,6 @@ impl Store {
             total_agent_runs: total_agent_runs as u64,
             total_input_tokens: in_tok as u64,
             total_output_tokens: out_tok as u64,
-            total_cost_usd: cost,
         })
     }
 
@@ -1073,9 +1057,9 @@ impl Store {
             INSERT INTO boards (
                 id, name, department, goal, working_dir, status,
                 max_concurrency, max_messages, max_hops, max_budget_usd,
-                message_count, input_tokens, output_tokens, cached_tokens, cost_usd, num_turns,
+                message_count, input_tokens, output_tokens, cached_tokens, num_turns,
                 created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0.0, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
             "#,
             params![
                 b.id,
@@ -1087,12 +1071,10 @@ impl Store {
                 b.max_concurrency as i64,
                 b.max_messages as i64,
                 b.max_hops as i64,
-                b.max_budget_usd,
                 b.message_count as i64,
                 b.usage.input_tokens as i64,
                 b.usage.output_tokens as i64,
                 b.usage.cached_tokens as i64,
-                b.usage.cost_usd,
                 b.usage.num_turns as i64,
                 b.created_at.to_rfc3339(),
                 b.updated_at.to_rfc3339(),
@@ -1142,14 +1124,14 @@ impl Store {
                 id, board_id, handle, role, department, route, model_override,
                 system_prompt, working_dir, use_worktree, state, session_id,
                 last_provider, last_model, last_seen_seq, messages_sent, messages_received,
-                input_tokens, output_tokens, cached_tokens, cost_usd, num_turns,
+                input_tokens, output_tokens, cached_tokens, num_turns,
                 created_at, last_active_at
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11, ?12,
                 ?13, ?14, ?15, ?16, ?17,
-                ?18, ?19, ?20, ?21, ?22,
-                ?23, ?24
+                ?18, ?19, ?20, ?21,
+                ?22, ?23
             )
             ON CONFLICT(board_id, handle) DO UPDATE SET
                 role = excluded.role,
@@ -1169,7 +1151,6 @@ impl Store {
                 input_tokens = excluded.input_tokens,
                 output_tokens = excluded.output_tokens,
                 cached_tokens = excluded.cached_tokens,
-                cost_usd = excluded.cost_usd,
                 num_turns = excluded.num_turns,
                 last_active_at = excluded.last_active_at
             "#,
@@ -1194,7 +1175,6 @@ impl Store {
                 a.usage.input_tokens as i64,
                 a.usage.output_tokens as i64,
                 a.usage.cached_tokens as i64,
-                a.usage.cost_usd,
                 a.usage.num_turns as i64,
                 a.created_at.to_rfc3339(),
                 a.last_active_at.map(|d| d.to_rfc3339()),
@@ -1312,10 +1292,9 @@ impl Store {
                 input_tokens = input_tokens + ?5,
                 output_tokens = output_tokens + ?6,
                 cached_tokens = cached_tokens + ?7,
-                cost_usd = cost_usd + ?8,
-                num_turns = num_turns + ?9,
-                last_active_at = ?10
-            WHERE board_id = ?11 AND handle = ?12
+                num_turns = num_turns + ?8,
+                last_active_at = ?9
+            WHERE board_id = ?10 AND handle = ?11
             "#,
             params![
                 session_id,
@@ -1325,7 +1304,6 @@ impl Store {
                 usage.input_tokens as i64,
                 usage.output_tokens as i64,
                 usage.cached_tokens as i64,
-                usage.cost_usd,
                 usage.num_turns as i64,
                 now,
                 board_id,
@@ -1338,16 +1316,14 @@ impl Store {
             SET input_tokens = input_tokens + ?1,
                 output_tokens = output_tokens + ?2,
                 cached_tokens = cached_tokens + ?3,
-                cost_usd = cost_usd + ?4,
-                num_turns = num_turns + ?5,
-                updated_at = ?6
-            WHERE id = ?7
+                num_turns = num_turns + ?4,
+                updated_at = ?5
+            WHERE id = ?6
             "#,
             params![
                 usage.input_tokens as i64,
                 usage.output_tokens as i64,
                 usage.cached_tokens as i64,
-                usage.cost_usd,
                 usage.num_turns as i64,
                 now,
                 board_id,
@@ -1372,11 +1348,11 @@ impl Store {
             INSERT INTO board_messages (
                 id, board_id, seq, sender, sender_kind, mentions_json, content,
                 hop_depth, provider, model, duration_ms,
-                input_tokens, output_tokens, cached_tokens, cost_usd, num_turns, created_at
+                input_tokens, output_tokens, cached_tokens, num_turns, created_at
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11,
-                ?12, ?13, ?14, ?15, ?16, ?17
+                ?12, ?13, ?14, ?15, ?16
             )
             "#,
             params![
@@ -1394,7 +1370,6 @@ impl Store {
                 msg.usage.input_tokens as i64,
                 msg.usage.output_tokens as i64,
                 msg.usage.cached_tokens as i64,
-                msg.usage.cost_usd,
                 msg.usage.num_turns as i64,
                 msg.created_at.to_rfc3339(),
             ],
@@ -1456,7 +1431,6 @@ impl Store {
         let mut total_working = 0usize;
         let mut total_waiting = 0usize;
         let mut total_messages = 0u64;
-        let mut total_cost = 0.0f64;
 
         for b in &boards {
             let agents = self.list_board_agents(&b.id)?;
@@ -1474,7 +1448,6 @@ impl Store {
             total_working += working_in_board;
             total_waiting += waiting_in_board;
             total_messages += b.message_count;
-            total_cost += b.usage.cost_usd;
 
             board_nodes.push(GraphBoardNode {
                 id: b.id.clone(),
@@ -1484,7 +1457,6 @@ impl Store {
                 agent_count: agents.len(),
                 working_agents: working_in_board,
                 message_count: b.message_count,
-                cost_usd: b.usage.cost_usd,
             });
 
             let dept = dept_map
@@ -1511,7 +1483,6 @@ impl Store {
                     state: a.state,
                     messages_sent: a.messages_sent,
                     messages_received: a.messages_received,
-                    cost_usd: a.usage.cost_usd,
                 });
             }
 
@@ -1559,7 +1530,6 @@ impl Store {
             waiting_agents: total_waiting,
             total_messages,
             total_edges: edges.len(),
-            total_cost_usd: total_cost,
         };
 
         Ok(SwarmGraph {
@@ -1630,14 +1600,12 @@ fn row_to_mission(r: &rusqlite::Row<'_>) -> rusqlite::Result<Mission> {
         max_concurrency: r.get::<_, i64>("max_concurrency")? as usize,
         enable_critic: r.get::<_, i32>("enable_critic")? != 0,
         max_revisions: r.get::<_, i64>("max_revisions")? as u32,
-        max_budget_usd: r.get("max_budget_usd")?,
         final_output: r.get("final_output")?,
         error: r.get("error")?,
         usage: UsageStats {
             input_tokens: r.get::<_, i64>("input_tokens")? as u64,
             output_tokens: r.get::<_, i64>("output_tokens")? as u64,
             cached_tokens: r.get::<_, i64>("cached_tokens")? as u64,
-            cost_usd: r.get("cost_usd")?,
             num_turns: r.get::<_, i64>("num_turns")? as u32,
         },
         config_json: serde_json::from_str(&config_str).unwrap_or(Value::Null),
@@ -1683,7 +1651,6 @@ fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskNode> {
             input_tokens: r.get::<_, i64>("input_tokens")? as u64,
             output_tokens: r.get::<_, i64>("output_tokens")? as u64,
             cached_tokens: r.get::<_, i64>("cached_tokens")? as u64,
-            cost_usd: r.get("cost_usd")?,
             num_turns: r.get::<_, i64>("num_turns")? as u32,
         },
         created_at: parse_dt(&created_str),
@@ -1710,7 +1677,6 @@ fn row_to_agent_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRun> {
             input_tokens: r.get::<_, i64>("input_tokens")? as u64,
             output_tokens: r.get::<_, i64>("output_tokens")? as u64,
             cached_tokens: r.get::<_, i64>("cached_tokens")? as u64,
-            cost_usd: r.get("cost_usd")?,
             num_turns: r.get::<_, i64>("num_turns")? as u32,
         },
         output_preview: r.get("output_preview")?,
@@ -1733,13 +1699,11 @@ fn row_to_board(r: &rusqlite::Row<'_>) -> rusqlite::Result<SwarmBoard> {
         max_concurrency: r.get::<_, i64>("max_concurrency")? as usize,
         max_messages: r.get::<_, i64>("max_messages")? as u64,
         max_hops: r.get::<_, i64>("max_hops")? as u32,
-        max_budget_usd: r.get("max_budget_usd")?,
         message_count: r.get::<_, i64>("message_count")? as u64,
         usage: UsageStats {
             input_tokens: r.get::<_, i64>("input_tokens")? as u64,
             output_tokens: r.get::<_, i64>("output_tokens")? as u64,
             cached_tokens: r.get::<_, i64>("cached_tokens")? as u64,
-            cost_usd: r.get("cost_usd")?,
             num_turns: r.get::<_, i64>("num_turns")? as u32,
         },
         created_at: parse_dt(&created_str),
@@ -1774,7 +1738,6 @@ fn row_to_board_agent(r: &rusqlite::Row<'_>) -> rusqlite::Result<BoardAgent> {
             input_tokens: r.get::<_, i64>("input_tokens")? as u64,
             output_tokens: r.get::<_, i64>("output_tokens")? as u64,
             cached_tokens: r.get::<_, i64>("cached_tokens")? as u64,
-            cost_usd: r.get("cost_usd")?,
             num_turns: r.get::<_, i64>("num_turns")? as u32,
         },
         created_at: parse_dt(&created_str),
@@ -1801,7 +1764,6 @@ fn row_to_board_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<BoardMessage>
             input_tokens: r.get::<_, i64>("input_tokens")? as u64,
             output_tokens: r.get::<_, i64>("output_tokens")? as u64,
             cached_tokens: r.get::<_, i64>("cached_tokens")? as u64,
-            cost_usd: r.get("cost_usd")?,
             num_turns: r.get::<_, i64>("num_turns")? as u32,
         },
         created_at: parse_dt(&created_str),

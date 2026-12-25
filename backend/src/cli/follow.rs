@@ -233,9 +233,6 @@ impl Follower {
         if tokens > 0 {
             facts.push(format!("{} tokens", amount(tokens)));
         }
-        if usage.cost_usd > 0.0 {
-            facts.push(format!("${:.2}", usage.cost_usd));
-        }
         facts.push(format!("legatus open {}", short(&campaign.id)));
         let line = Line::from(Span::styled(facts.join(" · "), theme::fg(theme::DIM)));
         eprintln!("{}", self.pen.write(&line));

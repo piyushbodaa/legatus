@@ -139,7 +139,6 @@ fn read_result(result: &Value, ev: &mut CliEvent) {
             input_tokens: used("input_tokens"),
             output_tokens: used("output_tokens"),
             cached_tokens: used("cache_read_tokens"),
-            cost_usd: 0.0,
             num_turns: result.get("num_turns").and_then(Value::as_u64).unwrap_or(1) as u32,
         }));
     }

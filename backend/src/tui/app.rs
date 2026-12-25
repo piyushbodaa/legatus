@@ -70,7 +70,6 @@ pub const COMMANDS: &[Command] = &[
     command("cohorts", "", "Choose which agent CLIs take part", Place::Anywhere),
     command("tribune", "", "Have a second agent check each piece of work", Place::Anywhere),
     command("worktrees", "", "Give each agent a git worktree of its own", Place::Anywhere),
-    command("budget", "dollars", "Stop when this much has been spent", Place::Anywhere),
     command("march", "file", "Carry out a plan written in a file", Place::Anywhere),
     command("recall", "", "Stop what is running", Place::Campaign),
     command("map", "", "See who waits for whom, and who talks to whom", Place::Campaign),
@@ -1354,15 +1353,6 @@ impl App {
                     None => self.say(Tone::Quiet, format!("Worktrees {}.", on_off(self.standing.worktrees))),
                 }
             }
-            "budget" => match argument.trim_start_matches('$').parse::<f64>() {
-                Ok(limit) if limit >= 0.0 && limit.is_finite() => {
-                    self.standing.budget_usd = limit;
-                    self.save_standing();
-                    let said = if limit > 0.0 { format!("At most ${limit:.2} for each order.") } else { "No limit.".into() };
-                    self.say(Tone::Quiet, said);
-                }
-                _ => self.say(Tone::Warn, "Give an amount, such as /budget 5. Zero means no limit."),
-            },
             "march" if argument.is_empty() => self.say(Tone::Warn, "Name the file with the plan, such as /march plan.json"),
             "march" => {
                 let file = self.folder.join(argument);

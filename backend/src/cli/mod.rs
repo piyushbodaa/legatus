@@ -4,7 +4,6 @@ mod board;
 mod follow;
 mod print;
 
-use crate::api;
 use crate::army::{Army, Formation, Standing};
 use crate::config::LegatusConfig;
 use crate::models::{CreateMissionRequest, Topology};
@@ -14,7 +13,6 @@ use crate::tui::{self, Start};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -26,7 +24,7 @@ pub use board::BoardCommand;
     name = "legatus",
     version,
     about = "Command an army of AI agents: Claude Code, Codex, Grok Build, Antigravity, Muse Code and more.",
-    after_help = "Without a command, Legatus opens its interface.\nTo look around without spending anything, try `legatus drill`."
+    after_help = "Without a command, Legatus opens its interface.\nTo look around with simulated agents, try `legatus drill`."
 )]
 pub struct Cli {
     /// Open the interface with this order written down. It goes out when you press Enter
@@ -127,7 +125,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Try everything with simulated agents. Nothing is read, changed or paid for
+    /// Try everything with simulated agents. Nothing is read or changed
     Drill {
         /// What to try [default: an example]
         order: Option<String>,
@@ -147,15 +145,6 @@ pub enum Command {
         #[arg(long)]
         force: bool,
     },
-    /// Offer all of this over HTTP, with live events
-    Serve {
-        /// The address to listen on [default: 127.0.0.1]
-        #[arg(long)]
-        host: Option<String>,
-        /// [default: 7700]
-        #[arg(short, long)]
-        port: Option<u16>,
-    },
 
     // Names from before 0.2. They keep working.
     #[command(hide = true, alias = "tui")]
@@ -174,8 +163,6 @@ pub enum Command {
         critic_route: Option<String>,
         #[arg(long)]
         dynamic_spawn: bool,
-        #[arg(long)]
-        budget: Option<f64>,
     },
     #[command(hide = true)]
     Swarm {
@@ -220,9 +207,6 @@ pub struct How {
     /// Give each agent a git worktree of its own
     #[arg(long, alias = "worktree")]
     pub worktrees: bool,
-    /// Stop when this much has been spent, in US dollars
-    #[arg(long, value_name = "USD")]
-    pub budget: Option<f64>,
     /// Print nothing but the whole result, as JSON
     #[arg(long)]
     pub json: bool,
@@ -260,7 +244,6 @@ impl Routes {
             council_rounds: None,
             enable_critic: self.critic,
             max_revisions: None,
-            max_budget_usd: None,
             task_timeout_secs: None,
             use_worktree: self.worktree.then_some(true),
             allow_dynamic_spawning: false,
@@ -449,7 +432,7 @@ impl Session {
                 let army = self.army();
                 let json = how.json;
                 let has_with = !how.with.is_empty();
-                let (tribune, worktrees, budget) = (how.tribune, how.worktrees, how.budget);
+                let (tribune, worktrees) = (how.tribune, how.worktrees);
                 let standing = terms(&army, Formation::Legion, how, has_with)?;
                 let mut request = tui::feed::march_request(&army, &standing, &file, None)?;
                 // When `--with` is given on an object-format plan file, apply the chosen cohort routes.
@@ -466,7 +449,6 @@ impl Session {
                 request.max_concurrency = concurrency.or(request.max_concurrency);
                 request.enable_critic |= tribune;
                 request.use_worktree = worktrees.then_some(true).or(request.use_worktree);
-                request.max_budget_usd = budget.or(request.max_budget_usd);
                 follow::mission(&self.engine, army, request, json).await
             }
             Command::Campaigns { limit, json } => {
@@ -498,14 +480,12 @@ impl Session {
                 let army = self.army();
                 board::run(&self.engine, army, action, self.named_folder()).await
             }
-            Command::Serve { host, port } => self.serve(host, port).await,
 
-            Command::Run { objective, with, critic_route, dynamic_spawn, budget } => {
+            Command::Run { objective, with, critic_route, dynamic_spawn } => {
                 let json = with.json;
                 let mut request = with.request(objective, Topology::Legion, self.named_folder());
                 request.critic_route = critic_route;
                 request.allow_dynamic_spawning = dynamic_spawn;
-                request.max_budget_usd = budget;
                 follow::mission(&self.engine, self.army(), request, json).await
             }
             Command::Swarm { objective, size, with } => {
@@ -613,20 +593,6 @@ impl Session {
         println!("Recalled {}.", campaign.title);
         Ok(ExitCode::SUCCESS)
     }
-
-    async fn serve(&self, host: Option<String>, port: Option<u16>) -> Result<ExitCode> {
-        let settings = &self.engine.config.server;
-        let host = host.unwrap_or_else(|| settings.host.clone());
-        let address: SocketAddr = format!("{host}:{}", port.unwrap_or(settings.port))
-            .parse()
-            .with_context(|| format!("{host} is not an address to listen on"))?;
-        let listener = tokio::net::TcpListener::bind(address)
-            .await
-            .with_context(|| format!("cannot listen on {address}"))?;
-        print::serving(listener.local_addr()?, &self.army());
-        axum::serve(listener, api::build_router(self.engine.clone())).await?;
-        Ok(ExitCode::SUCCESS)
-    }
 }
 
 /// Check the terms of an order before anybody is sent anywhere.
@@ -650,7 +616,6 @@ fn terms(army: &Army, formation: Formation, how: How, require_agent: bool) -> Re
         cohorts,
         tribune: how.tribune,
         worktrees: how.worktrees,
-        budget_usd: how.budget.unwrap_or(0.0).max(0.0),
     };
     match standing.held_back(army) {
         Some(why) if !standing.can_be_carried_out(army) => bail!(why),
@@ -690,12 +655,12 @@ mod tests {
 
     #[test]
     fn an_order_can_be_given_with_its_terms() {
-        let cli = parse("legatus order \"fix it\" -f wedge -w claude,codex --tribune --budget 2.5 -C /tmp").unwrap();
+        let cli = parse("legatus order \"fix it\" -f wedge -w claude,codex --tribune --worktrees -C /tmp").unwrap();
         assert_eq!(cli.dir.as_deref(), Some(Path::new("/tmp")));
         let Some(Command::Order { formation, how, .. }) = cli.command else { panic!("not an order") };
         assert_eq!(formation, Formation::Wedge);
         assert_eq!(how.with, ["claude", "codex"]);
-        assert!(how.tribune && how.budget == Some(2.5));
+        assert!(how.tribune && how.worktrees);
     }
 
     /// Scripts that were written for earlier versions go on working.
@@ -704,9 +669,8 @@ mod tests {
         for line in [
             "legatus ui --board abc",
             "legatus tui --demo",
-            "legatus serve --host 127.0.0.1 -p 9000",
             "legatus doctor --json",
-            "legatus run \"do it\" --commander a --worker b --critic --critic-route c -j 3 -C . --worktree --dynamic-spawn --budget 2 --json",
+            "legatus run \"do it\" --commander a --worker b --critic --critic-route c -j 3 -C . --worktree --dynamic-spawn --json",
             "legatus swarm \"do it\" -n 8 --worker a --commander b -j 4 -C . --worktree --critic --json",
             "legatus council \"do it\" -r 3 --worker a --commander b -C . --json",
             "legatus dag plan.json --commander a -j 4 -C . --critic --json",

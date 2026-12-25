@@ -366,18 +366,18 @@ async fn commands_can_be_found_and_used() {
     let mut stage = Stage::open(0);
     stage.until("camp is read", |app| app.camp_read).await;
     stage.control('c');
-    stage.write("/bud");
-    assert_eq!(stage.app.menu().unwrap().items[0].0, "/budget");
-    // It needs an amount, so choosing it does not run it yet.
+    stage.write("/form");
+    assert_eq!(stage.app.menu().unwrap().items[0].0, "/formation");
+    // It takes a formation name, so choosing it does not run it yet.
     stage.press(KeyCode::Enter);
-    assert_eq!(stage.app.editor.text(), "/budget ");
-    stage.order("2.50");
-    assert_eq!(stage.app.standing.budget_usd, 2.5);
-    assert!(stage.sees("$2.50"));
+    assert_eq!(stage.app.editor.text(), "/formation ");
+    stage.order("wedge");
+    assert_eq!(stage.app.standing.formation, Formation::Wedge);
+    assert!(stage.sees("Wedge"));
     stage.order("/tribune");
     assert!(stage.app.standing.tribune && stage.sees("tribune"));
-    stage.order("/formation wedge");
-    assert_eq!(stage.app.standing.formation, Formation::Wedge);
+    stage.order("/worktrees");
+    assert!(stage.app.standing.worktrees && stage.sees("worktrees"));
     stage.order("/nonsense");
     assert!(stage.sees("There is no command /nonsense here."));
     // Commands that need a campaign are not offered at camp.

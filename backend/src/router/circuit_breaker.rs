@@ -52,7 +52,7 @@ impl CircuitBreaker {
 
     /// Returns a probe guard if a request is permitted to attempt this provider.
     /// If the guard is dropped without calling `record_success` or `record_failure`
-    /// (e.g. on cancellation, budget error, or task abort), any consumed half-open probe
+    /// (e.g. on cancellation or task abort), any consumed half-open probe
     /// slot is automatically released.
     pub fn acquire_probe(&self) -> Option<ProbeGuard<'_>> {
         let mut g = self.inner.lock();

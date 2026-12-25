@@ -107,11 +107,6 @@ pub fn parse_grok_stream_line(line: &str) -> Option<CliEvent> {
                     input_tokens: used(&["inputTokens", "input_tokens", "prompt_tokens"]),
                     output_tokens: used(&["outputTokens", "output_tokens", "completion_tokens"]),
                     cached_tokens: used(&["cacheReadTokens", "cache_read_input_tokens", "cached_tokens"]),
-                    cost_usd: val
-                        .get("total_cost_usd")
-                        .or_else(|| usage.get("cost_usd"))
-                        .and_then(Value::as_f64)
-                        .unwrap_or(0.0),
                     num_turns: val.get("num_turns").and_then(Value::as_u64).unwrap_or(1) as u32,
                 }));
             }

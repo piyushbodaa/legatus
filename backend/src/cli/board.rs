@@ -138,7 +138,6 @@ pub async fn run(
                 max_concurrency: concurrency,
                 max_messages: None,
                 max_hops: Some(max_hops),
-                max_budget_usd: None,
                 agents: roster(agents.as_deref(), folder.as_deref(), worktree),
                 initial_message: message,
             };

@@ -96,7 +96,6 @@ pub fn parse_hermes_stream_line(line: &str) -> Option<CliEvent> {
                     input_tokens: used("input"),
                     output_tokens: used("output"),
                     cached_tokens: used("cache_read"),
-                    cost_usd: 0.0,
                     num_turns: 1,
                 }));
             }
