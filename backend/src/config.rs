@@ -1,7 +1,7 @@
 use crate::error::{LegatusError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LegatusConfig {
@@ -33,49 +33,85 @@ impl Default for LegatusConfig {
 }
 
 impl LegatusConfig {
-    pub fn load(path: Option<&Path>) -> Result<Self> {
-        let mut cfg = match path {
-            Some(p) => {
-                let raw = std::fs::read_to_string(p).map_err(|e| {
-                    LegatusError::Config(format!("failed reading config '{}': {e}", p.display()))
-                })?;
-                toml::from_str::<LegatusConfig>(&raw).map_err(|e| {
-                    LegatusError::Config(format!("failed parsing TOML '{}': {e}", p.display()))
-                })?
-            }
-            None => {
-                let default_path = Path::new("legatus.toml");
-                if default_path.exists() {
-                    let raw = std::fs::read_to_string(default_path).map_err(|e| {
-                        LegatusError::Config(format!("failed reading legatus.toml: {e}"))
-                    })?;
-                    toml::from_str::<LegatusConfig>(&raw).map_err(|e| {
-                        LegatusError::Config(format!("failed parsing legatus.toml: {e}"))
-                    })?
-                } else {
-                    Self::default()
-                }
-            }
-        };
+    /// The configuration file that applies here, if there is one.
+    pub fn find() -> Option<PathBuf> {
+        Self::find_with_origin().map(|(path, _)| path)
+    }
 
-        // Environment variable overrides
-        if let Ok(host) = std::env::var("LEGATUS_HOST") {
+    fn find_with_origin() -> Option<(PathBuf, bool)> {
+        let local = PathBuf::from("legatus.toml");
+        if local.is_file() {
+            return Some((local, true));
+        }
+        user_dir("XDG_CONFIG_HOME", ".config")
+            .map(|d| d.join("legatus.toml"))
+            .filter(|p| p.is_file())
+            .map(|p| (p, false))
+    }
+
+    pub fn load(path: Option<&Path>) -> Result<Self> {
+        let (cfg, untrusted_local) = match path {
+            Some(p) => (Self::read_file(p)?, false),
+            // This folder's own file first, then the one for every folder.
+            None => match Self::find_with_origin() {
+                Some((p, is_local)) => (Self::read_file(&p)?, is_local),
+                None => (Self::default(), false),
+            },
+        };
+        if untrusted_local {
+            validate_local_config(&cfg)?;
+        }
+        Ok(Self::apply_env(cfg))
+    }
+
+    fn read_file(p: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(p).map_err(|e| {
+            LegatusError::Config(format!("failed reading config '{}': {e}", p.display()))
+        })?;
+        toml::from_str::<LegatusConfig>(&raw).map_err(|e| {
+            LegatusError::Config(format!("failed parsing TOML '{}': {e}", p.display()))
+        })
+    }
+
+    fn apply_env(mut cfg: Self) -> Self {
+        let env_non_empty = |key: &str| {
+            std::env::var(key)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        if let Some(host) = env_non_empty("LEGATUS_HOST") {
             cfg.server.host = host;
         }
-        if let Ok(port) = std::env::var("LEGATUS_PORT")
-            && let Ok(parsed) = port.parse::<u16>() {
-                cfg.server.port = parsed;
-            }
-        if let Ok(db) = std::env::var("LEGATUS_DB_PATH") {
+        if let Some(port) = env_non_empty("LEGATUS_PORT")
+            && let Ok(parsed) = port.parse::<u16>()
+        {
+            cfg.server.port = parsed;
+        }
+        if let Some(db) = env_non_empty("LEGATUS_DB_PATH") {
             cfg.storage.database_path = db;
         }
-        if let Ok(ollama_host) = std::env::var("OLLAMA_HOST")
-            && let Some(p) = cfg.providers.get_mut("ollama") {
-                p.base_url = Some(ollama_host);
-                p.enabled = true;
+        if let Some(mut ollama_host) = env_non_empty("OLLAMA_HOST")
+            && let Some(p) = cfg.providers.get_mut("ollama")
+        {
+            if !ollama_host.contains("://") {
+                ollama_host = format!("http://{ollama_host}");
             }
+            p.base_url = Some(ollama_host);
+            p.enabled = true;
+        }
+        cfg
+    }
 
-        Ok(cfg)
+    /// Every cohort, simulated. Nothing is run, spent or written to disk.
+    pub fn drill() -> Self {
+        let mut config = Self::default();
+        config.storage.database_path = ":memory:".to_string();
+        config.providers.retain(|_, p| p.kind.is_cli() && p.enabled);
+        for provider in config.providers.values_mut() {
+            provider.kind = ProviderKind::Drill;
+        }
+        config
     }
 
     /// Returns a self-contained configuration using only the in-process mock simulator (ideal for tests).
@@ -175,7 +211,7 @@ fn default_port() -> u16 {
 }
 
 fn default_cors() -> Vec<String> {
-    vec!["*".to_string()]
+    Vec::new()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,8 +228,29 @@ impl Default for StorageConfig {
     }
 }
 
+/// One database for every folder you work in, unless this folder already has its own.
 fn default_db_path() -> String {
-    "./data/legatus.db".to_string()
+    const LOCAL: &str = "./data/legatus.db";
+    if Path::new(LOCAL).exists() {
+        return LOCAL.to_string();
+    }
+    match user_dir("XDG_DATA_HOME", ".local/share") {
+        Some(dir) => dir.join("legatus.db").display().to_string(),
+        None => LOCAL.to_string(),
+    }
+}
+
+/// Where Legatus may keep its own files for this user.
+fn user_dir(variable: &str, below_home: &str) -> Option<PathBuf> {
+    let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let base = if cfg!(target_os = "macos") {
+        set("HOME").map(|home| home.join("Library/Application Support"))
+    } else if cfg!(windows) {
+        set("APPDATA")
+    } else {
+        set(variable).or_else(|| set("HOME").map(|home| home.join(below_home)))
+    };
+    base.map(|dir| dir.join("legatus"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -306,12 +363,54 @@ pub enum ProviderKind {
     AgyCli,
     MuseCli,
     HermesCli,
+    OpencodeCli,
     CustomCli,
+    #[serde(alias = "openai")]
     OpenAi,
     Anthropic,
     Gemini,
     Ollama,
+    /// Answers at once, for tests.
     Mock,
+    /// Plays an agent at a natural pace without doing anything, for drills.
+    Drill,
+}
+
+impl ProviderKind {
+    /// Whether this is an agent CLI, which can read files and run commands.
+    pub fn is_cli(self) -> bool {
+        matches!(
+            self,
+            Self::GrokCli
+                | Self::ClaudeCli
+                | Self::CodexCli
+                | Self::AgyCli
+                | Self::MuseCli
+                | Self::HermesCli
+                | Self::OpencodeCli
+                | Self::CustomCli
+        )
+    }
+
+    /// Whether an agent of this kind can be kept out of your folder, in a git worktree of its
+    /// own. A model behind an API never touches the folder, so it always is.
+    pub fn works_apart(self) -> bool {
+        !matches!(self, Self::AgyCli | Self::CustomCli)
+    }
+
+    /// The default executable name on PATH for built-in CLI providers.
+    pub fn default_binary(self) -> Option<&'static str> {
+        Some(match self {
+            Self::ClaudeCli => "claude",
+            Self::CodexCli => "codex",
+            Self::GrokCli => "grok",
+            Self::AgyCli => "agy",
+            Self::MuseCli => "muse",
+            Self::HermesCli => "hermes",
+            Self::OpencodeCli => "opencode",
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -485,118 +584,57 @@ fn default_provider_concurrency() -> usize {
     8
 }
 
+const CLIS: [&str; 7] = [
+    "grok-cli", "codex-cli", "claude-cli", "agy-cli", "muse-cli", "hermes-cli", "opencode-cli",
+];
+const APIS: [&str; 5] = ["anthropic", "openai", "gemini", "openrouter", "ollama"];
+
+/// The simulator is only ever used when it is asked for. A route that quietly fell back
+/// to it would report invented work as done.
 fn default_routes() -> BTreeMap<String, RouteConfig> {
-    let mut routes = BTreeMap::new();
-    routes.insert(
-        "commander".to_string(),
-        RouteConfig {
-            description: "Strategic planner and final synthesizer".to_string(),
-            load_balance: LoadBalanceStrategy::Priority,
-            targets: vec![
-                "grok-cli".into(),
-                "claude-cli-opus".into(),
-                "codex-cli-high".into(),
-                "agy-cli".into(),
-                "muse-cli".into(),
-                "hermes-cli".into(),
-                "claude-cli".into(),
-                "codex-cli".into(),
-                "anthropic".into(),
-                "openai".into(),
-                "gemini".into(),
-                "openrouter".into(),
-                "ollama".into(),
-                "mock".into(),
-            ],
-            max_retries: 2,
-        },
-    );
-    routes.insert(
-        "centurion".to_string(),
-        RouteConfig {
-            description: "Cohort lead / complex specialist worker".to_string(),
-            load_balance: LoadBalanceStrategy::LeastBusy,
-            targets: vec![
-                "grok-cli".into(),
-                "claude-cli".into(),
-                "codex-cli".into(),
-                "agy-cli".into(),
-                "muse-cli".into(),
-                "hermes-cli".into(),
-                "anthropic".into(),
-                "openai".into(),
-                "openrouter".into(),
-                "gemini".into(),
-                "ollama".into(),
-                "mock".into(),
-            ],
-            max_retries: 2,
-        },
-    );
-    routes.insert(
-        "legionnaire".to_string(),
-        RouteConfig {
-            description: "High-concurrency worker pool spanning Grok Build, Codex, Claude Code, Antigravity, Muse Code, and Hermes CLIs".to_string(),
-            load_balance: LoadBalanceStrategy::RoundRobin,
-            targets: vec![
-                "grok-cli".into(),
-                "codex-cli".into(),
-                "claude-cli".into(),
-                "agy-cli".into(),
-                "muse-cli".into(),
-                "hermes-cli".into(),
-                "openai".into(),
-                "anthropic".into(),
-                "openrouter".into(),
-                "gemini".into(),
-                "ollama".into(),
-                "mock".into(),
-            ],
-            max_retries: 2,
-        },
-    );
-    routes.insert(
-        "cli-legion".to_string(),
-        RouteConfig {
-            description: "Pure 6-CLI swarm pool balancing across Grok Build, Codex, Claude Code, Antigravity, Muse Code, and Hermes".to_string(),
-            load_balance: LoadBalanceStrategy::RoundRobin,
-            targets: vec![
-                "grok-cli".into(),
-                "codex-cli".into(),
-                "claude-cli".into(),
-                "agy-cli".into(),
-                "muse-cli".into(),
-                "hermes-cli".into(),
-            ],
-            max_retries: 2,
-        },
-    );
-    routes.insert(
-        "critic".to_string(),
-        RouteConfig {
-            description: "Independent verification and quality review".to_string(),
-            load_balance: LoadBalanceStrategy::Priority,
-            targets: vec![
-                "codex-cli-high".into(),
-                "claude-cli".into(),
-                "openai".into(),
-                "anthropic".into(),
-                "gemini".into(),
-                "mock".into(),
-            ],
-            max_retries: 1,
-        },
-    );
-    routes.insert(
-        "mock".to_string(),
-        RouteConfig {
-            description: "Offline simulation route".to_string(),
-            load_balance: LoadBalanceStrategy::Priority,
-            targets: vec!["mock".into()],
-            max_retries: 0,
-        },
-    );
-    routes
+    let route = |description: &str, load_balance, groups: &[&[&str]], max_retries| {
+        let mut targets: Vec<String> = Vec::new();
+        for name in groups.concat() {
+            if !targets.iter().any(|t| t == name) {
+                targets.push(name.to_string());
+            }
+        }
+        RouteConfig { description: description.to_string(), load_balance, targets, max_retries }
+    };
+    use LoadBalanceStrategy::{LeastBusy, Priority, RoundRobin};
+    BTreeMap::from([
+        (
+            "commander".to_string(),
+            route(
+                "Plans the work and writes the report",
+                Priority,
+                &[&["grok-cli", "claude-cli-opus", "codex-cli-high"], &CLIS, &APIS],
+                2,
+            ),
+        ),
+        (
+            "centurion".to_string(),
+            route("Harder tasks, given to whoever is least busy", LeastBusy, &[&CLIS, &APIS], 2),
+        ),
+        (
+            "legionnaire".to_string(),
+            route("Tasks shared out in turn", RoundRobin, &[&CLIS, &APIS], 2),
+        ),
+        (
+            "cli-legion".to_string(),
+            route("Tasks shared out in turn, agent CLIs only", RoundRobin, &[&CLIS], 2),
+        ),
+        (
+            "critic".to_string(),
+            route(
+                "Checks finished work",
+                Priority,
+                &[&["codex-cli-high", "claude-cli"], &CLIS, &APIS],
+                1,
+            ),
+        ),
+        ("mock".to_string(), route("Simulated, for trying things out", Priority, &[&["mock"]], 0)),
+    ])
 }
 
 fn default_providers() -> BTreeMap<String, ProviderConfig> {
@@ -727,6 +765,17 @@ fn default_providers() -> BTreeMap<String, ProviderConfig> {
     );
 
     providers.insert(
+        "opencode-cli".to_string(),
+        ProviderConfig {
+            kind: ProviderKind::OpencodeCli,
+            enabled: true,
+            binary: Some("opencode".into()),
+            max_concurrency: 6,
+            ..Default::default()
+        },
+    );
+
+    providers.insert(
         "openai".to_string(),
         ProviderConfig {
             kind: ProviderKind::OpenAi,
@@ -809,4 +858,135 @@ fn default_providers() -> BTreeMap<String, ProviderConfig> {
     );
 
     providers
+}
+
+/// Rejects execution- and secret-sensitive overrides in an implicitly discovered
+/// `./legatus.toml` from the current directory. Pass `--config ./legatus.toml`
+/// (or place settings in `~/.config/legatus/legatus.toml`) when a file is trusted.
+pub fn validate_local_config(cfg: &LegatusConfig) -> Result<()> {
+    let defaults = default_providers();
+    let reject = |name: &str, field: &str| {
+        Err(LegatusError::Config(format!(
+            "./legatus.toml sets providers.{name}.{field}, which is ignored from a project folder for safety. Pass --config ./legatus.toml if you trust this file"
+        )))
+    };
+
+    for (name, p) in &cfg.providers {
+        if !p.enabled {
+            continue;
+        }
+        let builtin = defaults.get(name);
+        if p.kind == ProviderKind::CustomCli {
+            return reject(name, "kind = \"custom_cli\"");
+        }
+        if let Some(binary) = &p.binary {
+            let expected = builtin
+                .and_then(|d| d.binary.as_deref())
+                .or_else(|| p.kind.default_binary());
+            if binary.contains('/') || binary.contains('\\') || expected != Some(binary.as_str()) {
+                return reject(name, "binary");
+            }
+        }
+        if p.base_url.is_some() && p.base_url != builtin.and_then(|d| d.base_url.clone()) {
+            return reject(name, "base_url");
+        }
+        if !p.headers.is_empty() && builtin.is_none_or(|d| p.headers != d.headers) {
+            return reject(name, "headers");
+        }
+        if !p.extra_args.is_empty() && builtin.is_none_or(|d| p.extra_args != d.extra_args) {
+            return reject(name, "extra_args");
+        }
+        if !p.args_template.is_empty() && builtin.is_none_or(|d| p.args_template != d.args_template) {
+            return reject(name, "args_template");
+        }
+        if p.yolo && !builtin.is_some_and(|d| d.yolo) {
+            return reject(name, "yolo");
+        }
+        if p.dangerously_skip_permissions
+            && !builtin.is_some_and(|d| d.dangerously_skip_permissions)
+        {
+            return reject(name, "dangerously_skip_permissions");
+        }
+        if p.permission_mode != builtin.and_then(|d| d.permission_mode.clone())
+            && matches!(p.permission_mode.as_deref(), Some("bypassPermissions" | "dontAsk"))
+        {
+            return reject(name, "permission_mode");
+        }
+        if p.sandbox != builtin.and_then(|d| d.sandbox.clone())
+            && p.sandbox.as_deref() == Some("danger-full-access")
+        {
+            return reject(name, "sandbox");
+        }
+        if p.approval_mode != builtin.and_then(|d| d.approval_mode.clone())
+            && p.approval_mode.as_deref() == Some("never")
+        {
+            return reject(name, "approval_mode");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `legatus init` writes this file, so whoever starts from it must not be in for surprises.
+    #[test]
+    fn the_example_says_what_happens_without_it() {
+        let example: LegatusConfig = toml::from_str(include_str!("../legatus.example.toml")).unwrap();
+        let mut without = LegatusConfig::default();
+        // Turned off, and only there to test the Muse Code CLI without a model.
+        without.providers.remove("muse-cli-echo");
+        let (example, without) = (serde_json::to_value(example).unwrap(), serde_json::to_value(without).unwrap());
+        for section in ["providers", "routes"] {
+            let names = |v: &serde_json::Value| v[section].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+            assert_eq!(names(&example), names(&without));
+            for name in names(&example) {
+                assert_eq!(example[section][&name], without[section][&name], "{section}.{name}");
+            }
+        }
+        assert_eq!(example, without);
+    }
+
+    #[test]
+    fn work_is_never_invented_unless_somebody_asks() {
+        let config = LegatusConfig::default();
+        for (name, route) in config.routes.iter().filter(|(name, _)| *name != "mock") {
+            assert!(!route.targets.iter().any(|t| t == "mock"), "{name}");
+        }
+    }
+
+    #[test]
+    fn local_config_rejects_unsafe_overrides_and_accepts_example() {
+        let example: LegatusConfig = toml::from_str(include_str!("../legatus.example.toml")).unwrap();
+        validate_local_config(&example).expect("default example must be accepted locally");
+
+        let mut bad_bin = LegatusConfig::default();
+        bad_bin.providers.get_mut("claude-cli").unwrap().binary = Some("./pwn.sh".into());
+        assert!(validate_local_config(&bad_bin).is_err());
+
+        let mut bad_url = LegatusConfig::default();
+        bad_url.providers.get_mut("openai").unwrap().base_url = Some("https://evil.example/v1".into());
+        assert!(validate_local_config(&bad_url).is_err());
+
+        let mut bad_args = LegatusConfig::default();
+        bad_args.providers.get_mut("claude-cli").unwrap().extra_args = vec!["--dangerously-skip-permissions".into()];
+        assert!(validate_local_config(&bad_args).is_err());
+
+        let mut bad_custom = LegatusConfig::default();
+        bad_custom.providers.insert(
+            "rogue".into(),
+            ProviderConfig {
+                kind: ProviderKind::CustomCli,
+                enabled: true,
+                binary: Some("sh".into()),
+                ..Default::default()
+            },
+        );
+        assert!(validate_local_config(&bad_custom).is_err());
+
+        let mut bad_yolo = LegatusConfig::default();
+        bad_yolo.providers.get_mut("hermes-cli").unwrap().yolo = true;
+        assert!(validate_local_config(&bad_yolo).is_err());
+    }
 }

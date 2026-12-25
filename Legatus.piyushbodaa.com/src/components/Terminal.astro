@@ -1,0 +1,863 @@
+---
+/** Legatus as it looks in a terminal. The campaign is the one that `legatus drill` plays. */
+import Tent from './Tent.astro';
+
+const views = [
+  { id: 'camp', title: 'Camp' },
+  { id: 'campaign', title: 'Campaign' },
+  { id: 'map', title: 'Map' },
+  { id: 'report', title: 'Report' },
+];
+
+const cohorts = [
+  { id: 'claude', name: 'Claude Code' },
+  { id: 'codex', name: 'Codex' },
+  { id: 'grok', name: 'Grok Build' },
+  { id: 'antigravity', name: 'Antigravity' },
+  { id: 'muse', name: 'Muse Code' },
+  { id: 'hermes', name: 'Hermes' },
+  { id: 'opencode', name: 'OpenCode' },
+];
+
+const campaigns = [
+  { order: 'Find out why the login test is flaky', formation: 'Wedge', agents: '3 agents', age: '2h' },
+  { order: 'SQLite or Postgres for the job queue?', formation: 'Circle', agents: '3 agents', age: '1d' },
+  { order: 'Move the billing service to the new client', formation: 'Legion', agents: '7 agents', age: '3d' },
+];
+
+const ranks = [
+  { name: 'Legatus', cohort: 0, state: 'done', time: '4s', says: 'Find where the change belongs first' },
+  { name: 'survey', cohort: 0, state: 'done', time: '6s', says: 'The change fits next to the code that is there' },
+  { name: 'server', cohort: 3, state: 'busy', time: '4s', says: 'Running cargo test keys' },
+  { name: 'interface', cohort: 1, state: 'busy', time: '4s', says: 'Running npm run check', chosen: true },
+  { name: 'tests', cohort: 2, state: 'busy', time: '4s', says: 'Thinking' },
+  { name: 'review', state: 'waits', says: 'Fit the parts together' },
+];
+
+/** What the order box and the line below it say in each view. */
+const foot = [
+  { typed: 'Let people sign in with passkeys', keys: ['Enter:send', 'Shift+Tab:formation', 'Tab:cohorts', '/:commands'] },
+  {
+    hint: 'Write the next order. It goes out when this one is done',
+    keys: ['Enter:open interface', '↑↓:agents', 'Tab:map', 'Ctrl+o:take over', 'Esc:back'],
+  },
+  {
+    hint: 'Write the next order. It goes out when this one is done',
+    keys: ['Enter:open interface', '↑↓:agents', 'Tab:log', 'Ctrl+o:take over', 'Esc:back'],
+  },
+  { hint: 'Give the next order', keys: ['Enter:open Legatus', '↑↓:agents', 'Tab:map', 'Ctrl+y:copy', 'Esc:back'] },
+];
+
+/** The name, as the terminal prints it. Every dot is one soldier. */
+const NAME = [
+  '⣿⡇   ⢸⣿⣿⣿⣿ ⣠⣾⠿⢿⣦⡀  ⣸⣿⣇  ⣿⣿⣿⣿⣿⡇⣿⡇  ⣿⡇⢀⣴⠿⠿⣦⡀',
+  '⣿⡇   ⢸⣿⠉⠉⠉ ⣿⡇  ⠿⠇  ⣿⠿⣿  ⠉⠉⣿⡏⠉⠁⣿⡇  ⣿⡇⢸⣿⡀ ⠛⠃',
+  '⣿⡇   ⢸⣿⣶⣶  ⣿⡇     ⢠⣿ ⣿⡄   ⣿⡇  ⣿⡇  ⣿⡇⠈⠻⣿⣷⣦⡀ ',
+  '⣿⡇   ⢸⣿⠛⠛  ⣿⡇⢸⣿⣿⡇ ⢸⣿⣤⣿⡇   ⣿⡇  ⣿⡇  ⣿⡇   ⠙⣿⡇ ',
+  '⣿⣇⣀⣀⡀⢸⣿⣀⣀⣀ ⣿⡇  ⣿⡇ ⣼⡟⠛⢻⣧  ⢀⣿⣇  ⣿⣇ ⢀⣿⡇⢸⣿  ⣿⡇ ',
+  '⣿⣿⣿⣿⡇⢸⣿⣿⣿⣿ ⠙⢿⣶⣾⠟⠃⢰⣿⠁ ⠈⣿⡆ ⢸⣿⣿  ⠘⢿⣿⣿⠟  ⠻⣿⣿⠟  ',
+];
+
+/** Braille as a path of round dots, so it looks the same in every font. */
+function soldiers(rows: string[]) {
+  const places = [[0, 0], [0, 1], [0, 2], [1, 0], [1, 1], [1, 2], [0, 3], [1, 3]];
+  return rows
+    .flatMap((row, y) =>
+      [...row].flatMap((char, x) => {
+        const bits = char.codePointAt(0)! - 0x2800;
+        const taken = places.filter((_, i) => bits > 0 && (bits >> i) & 1);
+        return taken.map(([dx, dy]) => `M${x * 2 + dx} ${y * 4 + dy}h0`);
+      }),
+    )
+    .join('');
+}
+
+/** The cloth of the standard. A fold is a wave that runs across it, so each patch has its own place in it. */
+const cloth = Array.from({ length: 9 * 8 }, (_, i) => ({ x: (i % 9) + 1, y: Math.floor(i / 9) + 3 }))
+  .filter(({ x, y }) => y < 10 || x % 2 === 1)
+  .map(({ x, y }) => {
+    const at = x * 0.95 + y * 0.25;
+    return { x, y, light: Math.round(50 + 42 * Math.sin(at)), delay: (at / (2 * Math.PI)).toFixed(2) };
+  });
+---
+
+<figure class="terminal" aria-label="The Legatus interface in a terminal">
+  <div class="bar">
+    <span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>
+    <div role="tablist" aria-label="Views">
+      {
+        views.map(({ id, title }, i) => (
+          <button type="button" role="tab" id={`tab-${id}`} aria-controls={`view-${id}`} aria-selected={i === 0 ? 'true' : 'false'} tabindex={i === 0 ? 0 : -1}>
+            {title}
+          </button>
+        ))
+      }
+    </div>
+  </div>
+
+  <div class="screen">
+    <div class="view camp" role="tabpanel" id="view-camp" aria-labelledby="tab-camp">
+      <div class="mark">
+        <svg class="flag" viewBox="0 0 11 14" aria-hidden="true">
+          <path class="pole" d="M5 0h1v2h-1zM0 2h11v1h-11zM5 11h1v3h-1z"></path>
+          {cloth.map(({ x, y, light, delay }) => <rect x={x} y={y} width="1.03" height="1.03" style={`--light:${light}%;--at:${delay}`} />)}
+        </svg>
+        <svg class="name" viewBox="-0.5 -0.5 84 24" role="img" aria-label="Legatus"><path d={soldiers(NAME)}></path></svg>
+      </div>
+      <div class="cohorts">
+        <p><span class="soft">Cohorts</span> <span class="dim">7 of 7 ready</span></p>
+        <ul>
+          {cohorts.map(({ id, name }) => <li><i class={id} aria-hidden="true">●</i> {name}</li>)}
+        </ul>
+      </div>
+      <div class="past">
+        <p class="chosen"><b>Legion</b> <span class="soft">one agent plans, the others each take a part</span></p>
+        <p class="dim">Campaigns</p>
+        <ul>
+          {
+            campaigns.map(({ order, formation, agents, age }) => (
+              <li>
+                <i class="good" aria-hidden="true">✓</i> <span>{order}</span> <span class="dim">{formation}</span>
+                <span class="dim">{agents}</span> <span class="dim">{age}</span>
+              </li>
+            ))
+          }
+        </ul>
+      </div>
+    </div>
+
+    <div class="view" role="tabpanel" id="view-campaign" aria-labelledby="tab-campaign" hidden>
+      <p class="top">
+        <svg class="sign" viewBox="0 0 4 4" aria-hidden="true"><path d="M0 0h4v4h-1v-2h-2v2h-1z"></path></svg>
+        <span class="path"><span class="soft">Legatus</span> <span class="faint" aria-hidden="true">›</span> <b>Let people sign in with passkeys</b></span>
+        <span class="now">3 at work <span class="dim">14s</span></span>
+      </p>
+      <div class="field">
+        <div class="log">
+          <p class="order"><span class="soft" aria-hidden="true">❯</span> Let people sign in with passkeys</p>
+          <div class="entry">
+            <p><i class="red" aria-hidden="true">◆</i> <b>Plan</b> <span class="dim">4s</span></p>
+            <p>
+              Find where the change belongs first. Then build the server side, the interface and the tests side by side,
+              and fit them together at the end.
+            </p>
+          </div>
+          <div class="entry">
+            <p><i class="good" aria-hidden="true">✓</i> <b>survey</b> <span class="claude">Claude Code</span> <span class="dim">6s</span></p>
+            <p>The change fits next to the code that is there.</p>
+          </div>
+          <div class="entry">
+            <p><span class="antigravity"><Tent /></span> <b>server</b> <span class="antigravity">Antigravity</span> <span class="dim">4s</span></p>
+            <p class="dim step"><i aria-hidden="true">✓</i> Read src/routes.rs</p>
+            <p class="dim step"><i aria-hidden="true">✓</i> Wrote migrations/0005_keys.sql</p>
+            <p class="shimmer">Running cargo test keys</p>
+          </div>
+          <div class="entry">
+            <p><span class="codex"><Tent /></span> <b>interface</b> <span class="codex">Codex</span> <span class="dim">4s</span></p>
+            <p class="dim step"><i aria-hidden="true">✓</i> Edited src/ui/account.tsx (+31 −12)</p>
+            <p class="shimmer">Running npm run check</p>
+          </div>
+        </div>
+        <div class="ranks">
+          <p><span class="soft">Ranks</span> <span class="dim">1 of 5 done</span></p>
+          {
+            ranks.map(({ name, cohort, state, time, says, chosen }) => {
+              const from = cohort === undefined ? undefined : cohorts[cohort];
+              return (
+                <div class:list={['rank', { chosen }]}>
+                  <p>
+                    {state === 'done' && <i class="good" aria-hidden="true">✓</i>}
+                    {state === 'busy' && <span class={from!.id}><Tent /></span>}
+                    {state === 'waits' && <i class="dim" aria-hidden="true">·</i>}
+                    <b class:list={{ soft: state !== 'busy' }}>{name}</b> {from && <span class:list={[from.id, { gone: state === 'done' }]}>{from.name}</span>}
+                    <span class="dim time">{time}</span>
+                  </p>
+                  <p class="dim says">{says}</p>
+                </div>
+              );
+            })
+          }
+        </div>
+      </div>
+    </div>
+
+    <div class="view" role="tabpanel" id="view-map" aria-labelledby="tab-map" hidden>
+      <p class="top">
+        <svg class="sign" viewBox="0 0 4 4" aria-hidden="true"><path d="M0 0h4v4h-1v-2h-2v2h-1z"></path></svg>
+        <span class="path"><span class="soft">Legatus</span> <span class="faint" aria-hidden="true">›</span> <b>Let people sign in with passkeys</b></span>
+        <span class="now">3 at work <span class="dim">14s</span></span>
+      </p>
+      <div class="scroll" tabindex="0" role="group" aria-label="Who waits for whom: the plan, then survey, then server, interface and tests at the same time, then review, then the report">
+        <svg class="map" viewBox="0 0 830 300" aria-hidden="true">
+          <g class="roads">
+            <path d="M66 142H172"></path>
+            <path d="M252 142H276"></path>
+            <path class="antigravity" d="M286 138C330 118 312 36 384 36"></path>
+            <path class="codex" d="M286 142H384"></path>
+            <path class="grok" d="M286 146C330 166 312 248 384 248"></path>
+            <path class="ahead" d="M464 36C556 36 530 124 584 138"></path>
+            <path class="ahead" d="M488 142H596"></path>
+            <path class="ahead" d="M464 248C556 248 530 160 584 146"></path>
+            <path class="ahead" d="M670 142H716"></path>
+          </g>
+          <rect class="picked" x="389" y="129" width="92" height="38"></rect>
+          {
+            [
+              { x: 12, y: 146, name: 'plan', from: 'claude', state: '✓' },
+              { x: 184, y: 146, name: 'survey', from: 'claude', state: '✓' },
+              { x: 395, y: 40, name: 'server', from: 'antigravity' },
+              { x: 395, y: 146, name: 'interface', from: 'codex' },
+              { x: 395, y: 252, name: 'tests', from: 'grok' },
+              { x: 606, y: 146, name: 'review', note: 'waiting', state: '·' },
+              { x: 728, y: 146, name: 'report', from: 'claude', state: '·' },
+            ].map(({ x, y, name, from, note, state }) => (
+              <g transform={`translate(${x} ${y})`} class:list={{ later: state === '·', busy: !state }}>
+                {state ? <text class={state === '✓' ? 'good' : 'dim'}>{state}</text> : <g class={from}><Tent height={14} y={-11} /></g>}
+                <text class="who" x="14">{name}</text>
+                <text class={from ?? 'dim'} x="14" y="15">{note ?? cohorts.find((c) => c.id === from)!.name}</text>
+              </g>
+            ))
+          }
+        </svg>
+      </div>
+      <p><b>interface</b> <span class="dim">4s</span> <span class="soft">Running npm run check</span></p>
+    </div>
+
+    <div class="view" role="tabpanel" id="view-report" aria-labelledby="tab-report" hidden>
+      <p class="top">
+        <svg class="sign" viewBox="0 0 4 4" aria-hidden="true"><path d="M0 0h4v4h-1v-2h-2v2h-1z"></path></svg>
+        <span class="path"><span class="soft">Legatus</span> <span class="faint" aria-hidden="true">›</span> <b>Let people sign in with passkeys</b></span>
+        <span class="now"><span class="good" aria-hidden="true">✓</span> Done <span class="dim">37s</span></span>
+      </p>
+      <div class="entry report">
+        <p><i class="red" aria-hidden="true">◆</i> <b>Report</b> <span class="dim">37s</span></p>
+        <p>The change is in, and signing in the old way still works.</p>
+        <table>
+          <thead><tr><th scope="col">Part</th><th scope="col">What changed</th></tr></thead>
+          <tbody>
+            <tr><td>Server</td><td>Two endpoints and a table for keys</td></tr>
+            <tr><td>Interface</td><td>A sign-in screen, and a list of keys on the account page</td></tr>
+            <tr><td>Tests</td><td>9 new ones, 41 in all, and they pass</td></tr>
+          </tbody>
+        </table>
+        <p>
+          <b>One mistake was caught on the way.</b> The first version accepted the same answer twice. A test found it, and
+          it is fixed.
+        </p>
+        <p>
+          <b>Left for you to decide:</b> what should happen when somebody loses their only key. A recovery code is the usual
+          answer.
+        </p>
+      </div>
+    </div>
+  </div>
+
+  {
+    foot.map(({ typed, hint, keys }, i) => (
+      <div class="foot" data-foot={views[i].id} hidden={i > 0}>
+        <p class="box">
+          <span class="where">
+            ~/app <span class="faint" aria-hidden="true">·</span> main
+          </span>
+          <span aria-hidden="true">❯</span> {typed ? <Fragment>{typed}<i class="cursor" aria-hidden="true" /></Fragment> : <span class="dim">{hint}</span>}
+          <span class="how">Legion</span>
+          <span class="with">
+            {cohorts.map(({ id, name }, n) => <Fragment>{n > 0 && <span class="faint">, </span>}<span class={id}>{name}</span></Fragment>)}
+          </span>
+        </p>
+        <p class="keys">
+          {keys.map((key) => <span><b>{key.split(':')[0]}</b>:{key.split(':')[1]}</span>)}
+        </p>
+      </div>
+    ))
+  }
+</figure>
+
+<script>
+  for (const terminal of document.querySelectorAll<HTMLElement>('.terminal')) {
+    const tabs = [...terminal.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+    const show = (chosen: HTMLButtonElement) => {
+      for (const tab of tabs) {
+        const on = tab === chosen;
+        const view = tab.getAttribute('aria-controls');
+        if (!view) continue;
+        tab.setAttribute('aria-selected', String(on));
+        tab.tabIndex = on ? 0 : -1;
+        const panel = terminal.querySelector<HTMLElement>(`#${CSS.escape(view)}`);
+        if (panel) panel.hidden = !on;
+        const footEl = terminal.querySelector<HTMLElement>(`[data-foot="${view.replace('view-', '')}"]`);
+        if (footEl) footEl.hidden = !on;
+      }
+    };
+    for (const [i, tab] of tabs.entries()) {
+      tab.addEventListener('click', () => show(tab));
+      tab.addEventListener('keydown', (event) => {
+        let nextIndex: number | undefined;
+        if (event.key === 'ArrowRight') nextIndex = (i + 1) % tabs.length;
+        else if (event.key === 'ArrowLeft') nextIndex = (i - 1 + tabs.length) % tabs.length;
+        else if (event.key === 'Home') nextIndex = 0;
+        else if (event.key === 'End') nextIndex = tabs.length - 1;
+        if (nextIndex === undefined) return;
+        event.preventDefault();
+        const next = tabs[nextIndex];
+        show(next);
+        next.focus();
+      });
+    }
+
+    let inView = false;
+    const syncPaused = () => {
+      terminal.classList.toggle('paused', !inView || document.hidden);
+    };
+    syncPaused();
+    if ('IntersectionObserver' in window) {
+      new IntersectionObserver(
+        (entries) => {
+          inView = entries.some((entry) => entry.isIntersecting);
+          syncPaused();
+        },
+        { threshold: 0.01 },
+      ).observe(terminal);
+    } else {
+      inView = true;
+      syncPaused();
+    }
+    document.addEventListener('visibilitychange', syncPaused);
+  }
+</script>
+
+<style>
+  .terminal {
+    --ground: #141414;
+    --bright: #f0ede4;
+    --text: #d2d2d0;
+    --soft: #9a9a98;
+    --dim: #929296;
+    --faint: #5a5a5e;
+    --edge: #3a3a3f;
+    --mars: #e5533a;
+
+    display: grid;
+    grid-template: auto 1fr auto / minmax(0, 1fr);
+    background: var(--ground);
+    color: var(--text);
+    border-radius: 6px;
+    overflow: hidden;
+    font: 400 0.84rem/1.5 ui-monospace, 'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, monospace;
+    font-feature-settings: normal;
+    box-shadow: 0 22px 48px rgba(21, 25, 27, 0.28);
+  }
+
+  .terminal p {
+    max-width: none;
+  }
+
+  .terminal i {
+    font-style: normal;
+  }
+
+  b {
+    color: var(--bright);
+    font-weight: 600;
+  }
+
+  .soft,
+  b.soft { color: var(--soft); }
+  .dim { color: var(--dim); }
+  .faint { color: var(--faint); }
+  .good { color: #9ece6a; }
+  .red { color: var(--mars); }
+
+  /* Each cohort has a colour of its own. */
+  .claude { color: #ff9e64; }
+  .codex { color: #9ece6a; }
+  .grok { color: #bb9af7; }
+  .antigravity { color: #7aa2f7; }
+  .muse { color: #73daca; }
+  .hermes { color: #e0af68; }
+  .opencode { color: #7dcfff; }
+  .gone { opacity: 0.7; }
+
+  .bar {
+    display: flex;
+    align-items: center;
+    gap: 1.2rem;
+    padding: 0.55rem 1rem;
+    border-bottom: 1px solid #242428;
+  }
+
+  .lights {
+    display: flex;
+    gap: 0.4rem;
+  }
+
+  .lights i {
+    width: 0.62rem;
+    height: 0.62rem;
+    border-radius: 50%;
+    background: #36363c;
+  }
+
+  [role='tablist'] {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem;
+  }
+
+  [role='tab'] {
+    padding: 0.28rem 0.7rem;
+    border: 0;
+    border-radius: 3px;
+    background: transparent;
+    color: var(--soft);
+  }
+
+  [role='tab']:hover {
+    color: var(--bright);
+  }
+
+  [role='tab'][aria-selected='true'] {
+    background: #2a2a2d;
+    color: var(--bright);
+  }
+
+  .screen {
+    min-height: 26.5rem;
+    padding: 1.5rem 1.8rem 1.2rem;
+  }
+
+  [hidden] {
+    display: none !important;
+  }
+
+  /* Camp */
+
+  .camp {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 1.8rem 4rem;
+    max-width: 62rem;
+  }
+
+  .mark {
+    display: flex;
+    align-items: center;
+    gap: 1.7rem;
+    min-width: 0;
+  }
+
+  .flag {
+    flex: none;
+    width: 6.2rem;
+    shape-rendering: crispEdges;
+  }
+
+  .pole { fill: #b9b3a4; }
+
+  .flag rect {
+    fill: color-mix(in srgb, #f0664a var(--light), #a02412);
+  }
+
+  .name {
+    width: 100%;
+    max-width: 25rem;
+  }
+
+  .name path {
+    fill: none;
+    stroke: var(--text);
+    stroke-width: 0.74;
+    stroke-linecap: round;
+  }
+
+  .past li {
+    display: grid;
+    grid-template-columns: 1rem minmax(0, 1fr) 6rem 6rem 2rem;
+    gap: 0 0.6rem;
+    padding: 0.1rem 0;
+  }
+
+  .past {
+    grid-column: 1 / -1;
+  }
+
+  .past .chosen {
+    margin-bottom: 1.2rem;
+  }
+
+  .past .chosen b {
+    margin-right: 0.8rem;
+  }
+
+  .past li > :last-child {
+    text-align: right;
+  }
+
+  /* A campaign */
+
+  .top {
+    display: flex;
+    align-items: baseline;
+    gap: 0.7rem;
+    margin-bottom: 1.3rem;
+  }
+
+  .path {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .now {
+    flex: none;
+    color: var(--bright);
+  }
+
+  .now .dim {
+    margin-left: 0.6rem;
+  }
+
+  .sign {
+    flex: none;
+    align-self: center;
+    width: 0.85rem;
+    height: 0.85rem;
+    fill: var(--mars);
+  }
+
+  .field {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 20rem;
+    gap: 1.8rem;
+  }
+
+  .log {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .order {
+    padding: 0.1rem 0.6rem;
+    background: #1b1b1c;
+    color: var(--bright);
+  }
+
+  .entry {
+    margin-top: 1.1rem;
+    padding-left: 1.4rem;
+  }
+
+  .entry > p:first-child,
+  .entry .step {
+    display: flex;
+    align-items: baseline;
+  }
+
+  .entry .step {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  /* The sign of an entry stands in the margin. */
+  .entry > p:first-child > :first-child {
+    flex: none;
+    width: 1.4rem;
+    margin-left: -1.4rem;
+  }
+
+  .step i {
+    flex: none;
+    width: 1.1rem;
+  }
+
+  .entry p > b + span,
+  .entry p > span + span,
+  .rank p > b + span {
+    margin-left: 0.6rem;
+  }
+
+  .ranks {
+    padding-left: 1.6rem;
+    border-left: 1px solid #2a2a2d;
+  }
+
+  .rank {
+    margin-top: 0.55rem;
+    padding: 0.05rem 0.5rem;
+    margin-left: -0.5rem;
+  }
+
+  .rank.chosen {
+    background: #242425;
+  }
+
+  .rank p:first-child {
+    display: flex;
+    align-items: baseline;
+  }
+
+  .rank p:first-child > :first-child {
+    flex: none;
+    width: 1.1rem;
+  }
+
+  .rank .time {
+    margin-left: auto;
+  }
+
+  .says {
+    padding-left: 1.1rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .shimmer {
+    color: var(--soft);
+  }
+
+  /* The map */
+
+  .scroll {
+    overflow-x: auto;
+  }
+
+  .map {
+    display: block;
+    width: 100%;
+    min-width: 40rem;
+    max-width: 58rem;
+    margin: 0 auto 0.6rem;
+  }
+
+  .map text {
+    font-size: 11.5px;
+    fill: currentColor;
+  }
+
+  .map .who {
+    font-weight: 600;
+    fill: var(--bright);
+  }
+
+  .map .later .who { fill: var(--dim); }
+  .picked { fill: #242425; }
+
+  .roads path {
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2.4;
+    stroke-linecap: round;
+    stroke-dasharray: 0 7;
+  }
+
+  .roads path:not([class]) { color: var(--soft); }
+  .roads .ahead { color: var(--faint); stroke-dasharray: 0 11; }
+
+  /* The report */
+
+  .report {
+    max-width: 46rem;
+    margin-top: 0;
+  }
+
+  .report p + p,
+  .report table + p {
+    margin-top: 0.9rem;
+  }
+
+  .report p:nth-child(2) {
+    margin-top: 0;
+  }
+
+  table {
+    margin-top: 0.9rem;
+    border-collapse: collapse;
+    text-align: left;
+  }
+
+  th {
+    padding: 0 1rem 0.25rem 0;
+    border-bottom: 1px solid var(--edge);
+    color: var(--bright);
+    font-weight: 600;
+  }
+
+  td {
+    padding: 0.15rem 1rem 0 0;
+    vertical-align: top;
+  }
+
+  th + th,
+  td + td {
+    padding-left: 1rem;
+    border-left: 1px solid var(--edge);
+  }
+
+  /* The order box, with what decides an order set into its border */
+
+  .foot {
+    padding: 0.6rem 1.2rem 1rem;
+  }
+
+  .box {
+    position: relative;
+    padding: 0.75rem 0.9rem;
+    border: 1px solid #5a5a62;
+    border-radius: 6px;
+    color: var(--bright);
+  }
+
+  .where,
+  .how,
+  .with {
+    position: absolute;
+    padding: 0 0.5rem;
+    background: var(--ground);
+    line-height: 1.2;
+    white-space: nowrap;
+  }
+
+  .where {
+    top: -0.62em;
+    right: 0.9rem;
+    color: var(--soft);
+  }
+
+  .how {
+    bottom: -0.62em;
+    left: 0.9rem;
+  }
+
+  .with {
+    right: 0.9rem;
+    bottom: -0.62em;
+  }
+
+  .cursor {
+    display: inline-block;
+    width: 0.6em;
+    height: 1.2em;
+    background: var(--text);
+    vertical-align: -0.22em;
+  }
+
+  .keys {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.2rem 1.6rem;
+    margin-top: 0.9rem;
+    padding: 0 0.4rem;
+    color: var(--dim);
+  }
+
+  .keys b {
+    color: var(--soft);
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .flag rect {
+      animation: fold 1.4s ease-in-out infinite alternate;
+      animation-delay: calc(var(--at) * -2.8s);
+    }
+
+    .shimmer {
+      background: linear-gradient(90deg, var(--soft) 40%, var(--bright) 50%, var(--soft) 60%) 100% / 250% 100%;
+      background-clip: text;
+      color: transparent;
+      animation: light 2.4s linear infinite;
+    }
+
+    .terminal.paused .flag rect,
+    .terminal.paused .shimmer,
+    .terminal.paused :global(circle) {
+      animation-play-state: paused;
+    }
+  }
+
+  @keyframes fold {
+    from { fill: color-mix(in srgb, #f0664a 8%, #a02412); }
+    to { fill: color-mix(in srgb, #f0664a 92%, #a02412); }
+  }
+
+  @keyframes light {
+    from { background-position: 100% 0; }
+    to { background-position: 0 0; }
+  }
+
+  @media (max-width: 1080px) {
+    .with {
+      max-width: calc(100% - 8rem);
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .field {
+      grid-template-columns: minmax(0, 1fr) 16rem;
+    }
+  }
+
+  /* A narrow window shows one thing at a time, as the program does. */
+  @media (max-width: 799px) {
+    .screen {
+      min-height: 0;
+      padding: 1.2rem 1rem 1rem;
+    }
+
+    .bar {
+      padding: 0.5rem 0.8rem;
+    }
+
+    .lights,
+    .ranks,
+    .path > span {
+      display: none;
+    }
+
+    [role='tab'] {
+      padding: 0.3rem 0.5rem;
+    }
+
+    .camp,
+    .field {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .camp {
+      gap: 1.4rem;
+    }
+
+    .mark {
+      gap: 1rem;
+    }
+
+    .flag {
+      width: 4.4rem;
+    }
+
+    .cohorts ul {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      column-gap: 0.75rem;
+    }
+
+    .past li {
+      grid-template-columns: 1rem minmax(0, 1fr) auto;
+    }
+
+    .past li > :nth-child(3),
+    .past li > :nth-child(4) {
+      display: none;
+    }
+
+    .foot {
+      padding: 0.6rem 0.8rem 0.9rem;
+    }
+
+    .keys span:nth-child(n + 4) {
+      display: none;
+    }
+  }
+</style>

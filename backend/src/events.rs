@@ -1,4 +1,4 @@
-use crate::models::{SwarmEvent, SwarmEventKind};
+use crate::models::SwarmEvent;
 use crate::store::Store;
 use tokio::sync::broadcast;
 use tracing::warn;
@@ -18,10 +18,11 @@ impl EventBus {
 
     /// Publish an event to live subscribers and persist durable milestones to SQLite.
     pub fn emit(&self, event: SwarmEvent) {
-        if !matches!(event.kind, SwarmEventKind::AgentChunk)
-            && let Err(err) = self.store.insert_event(&event) {
-                warn!("failed persisting swarm event {}: {err}", event.id);
-            }
+        if !event.kind.is_live_only()
+            && let Err(err) = self.store.insert_event(&event)
+        {
+            warn!("failed persisting swarm event {}: {err}", event.id);
+        }
         let _ = self.tx.send(event);
     }
 

@@ -1,4 +1,5 @@
 pub mod api;
+pub mod army;
 pub mod blackboard;
 pub mod board;
 pub mod cli;

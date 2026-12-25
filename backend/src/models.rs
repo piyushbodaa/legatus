@@ -176,8 +176,8 @@ pub struct TaskNodeSpec {
     pub description: String,
     #[serde(default = "default_worker_role")]
     pub role: String,
-    /// Route or direct provider name.
-    #[serde(default = "default_legionnaire_route")]
+    /// Route or direct provider name. Without one, it goes to whoever works on the mission.
+    #[serde(default)]
     pub route: String,
     #[serde(default)]
     pub model_override: Option<String>,
@@ -431,8 +431,17 @@ pub enum SwarmEventKind {
     TaskStarted,
     TaskSpawned,
     AgentLog,
+    /// The next words of an agent's message. Sent live, not stored.
     AgentChunk,
+    /// Reasoning, when the CLI shares it. Sent live, not stored.
+    AgentThinking,
+    /// A whole message that is not the last one: said before a tool was used, handed in for
+    /// review, or broken off. The last one comes with the end of the task.
+    AgentSaid,
+    /// Which CLI and model took the work.
+    AgentAssigned,
     AgentToolUse,
+    AgentToolResult,
     TaskCompleted,
     TaskFailed,
     TaskRevisionRequested,
@@ -448,6 +457,13 @@ pub enum SwarmEventKind {
     BoardAgentStateChanged,
     BoardMessagePosted,
     BoardStatusChanged,
+}
+
+impl SwarmEventKind {
+    /// Live-only events are far too many to be worth storing.
+    pub fn is_live_only(self) -> bool {
+        matches!(self, Self::AgentChunk | Self::AgentThinking)
+    }
 }
 
 impl SwarmEvent {

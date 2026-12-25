@@ -4,7 +4,7 @@ use crate::config::{LegatusConfig, LoadBalanceStrategy, RouteConfig};
 use crate::error::{LegatusError, Result};
 use crate::events::EventBus;
 use crate::models::{SwarmEvent, SwarmEventKind};
-use crate::providers::{BackendRequest, BackendResponse, ProviderRegistry, ProviderStatus};
+use crate::providers::{BackendRequest, BackendResponse, ProviderRegistry, ProviderStatus, StreamSignal};
 use circuit_breaker::{CircuitBreaker, CircuitSnapshot};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -24,9 +24,13 @@ pub struct BudgetGuard {
 
 impl BudgetGuard {
     pub fn new(limit_usd: f64) -> Self {
+        Self::with_spent(limit_usd, 0.0)
+    }
+
+    pub fn with_spent(limit_usd: f64, spent_usd: f64) -> Self {
         Self {
             limit_usd,
-            spent_usd: Arc::new(Mutex::new(0.0)),
+            spent_usd: Arc::new(Mutex::new(spent_usd.max(0.0))),
         }
     }
 
@@ -62,6 +66,21 @@ impl BudgetGuard {
         }
         let spent = *self.spent_usd.lock();
         Some((self.limit_usd - spent).max(0.0))
+    }
+}
+
+struct InFlightGuard<'a>(&'a AtomicUsize);
+
+impl<'a> InFlightGuard<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -193,11 +212,23 @@ impl ModelRouter {
     /// Supports:
     /// - Configured route names (`"commander"`, `"legionnaire"`, `"critic"`)
     /// - Single direct provider names (`"claude-cli"`, `"codex-cli"`, `"openai"`)
-    /// - Comma-separated ad-hoc pools (`"claude-cli,codex-cli"`) -> round-robin balanced!
+    /// - Pools that share the work (`"claude-cli,codex-cli"`)
+    /// - Lines, where the next one steps in if the one before fails (`"claude-cli>codex-cli"`)
     fn resolve_candidates(&self, route_spec: &str) -> (Vec<String>, u32) {
         if let Some(rc) = self.routes.get(route_spec) {
             let candidates = self.order_candidates(route_spec, &rc.targets, rc.load_balance);
             return (candidates, rc.max_retries);
+        }
+
+        if route_spec.contains('>') {
+            let targets: Vec<String> = route_spec
+                .split('>')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let candidates =
+                self.order_candidates(route_spec, &targets, LoadBalanceStrategy::Priority);
+            return (candidates, 1);
         }
 
         // Ad-hoc comma-separated provider pool (e.g. "claude-cli,codex-cli")
@@ -212,9 +243,11 @@ impl ModelRouter {
             return (candidates, 1);
         }
 
-        // Direct single provider name
-        if self.registry.get(route_spec).is_some() {
-            return (vec![route_spec.to_string()], 1);
+        // Direct single provider name — must be enabled and ready.
+        let targets = [route_spec.to_string()];
+        let candidates = self.order_candidates(route_spec, &targets, LoadBalanceStrategy::Priority);
+        if !candidates.is_empty() {
+            return (candidates, 1);
         }
 
         (Vec::new(), 0)
@@ -273,6 +306,12 @@ impl ModelRouter {
         timeout_secs: u64,
         budget: Option<&BudgetGuard>,
     ) -> Result<BackendResponse> {
+        if req.cancel.is_cancelled() {
+            return Err(LegatusError::Cancelled(format!(
+                "agent '{}' cancelled before dispatch",
+                req.agent_name
+            )));
+        }
         if let Some(b) = budget {
             b.check()?;
             if req.max_budget_usd.is_none() {
@@ -280,14 +319,39 @@ impl ModelRouter {
             }
         }
 
-        let (candidates, max_retries) = self.resolve_candidates(route_spec);
+        let (mut candidates, max_retries) = self.resolve_candidates(route_spec);
         if candidates.is_empty() {
             return Err(LegatusError::NoAvailableProvider(route_spec.to_string()));
+        }
+
+        // Whoever wants agents kept apart must not find one at work in their own folder.
+        candidates.retain(|name| {
+            self.registry.get(name).is_none_or(|entry| {
+                let apart = req.use_worktree.unwrap_or(entry.config.use_worktree);
+                !apart || entry.backend.kind().works_apart()
+            })
+        });
+        if candidates.is_empty() {
+            return Err(LegatusError::Validation(format!(
+                "'{route_spec}' cannot work in a worktree. Choose somebody else, or turn worktrees off"
+            )));
+        }
+
+        // A session can only be carried on by the provider that has it, so ask that one first.
+        let session_owner = req.resume_provider.clone();
+        if let Some(at) = candidates.iter().position(|c| Some(c) == session_owner.as_ref()) {
+            candidates[..=at].rotate_right(1);
         }
 
         let mut last_err: Option<LegatusError> = None;
 
         for (idx, provider_name) in candidates.iter().enumerate() {
+            if session_owner.as_ref().is_some_and(|owner| owner != provider_name) {
+                req.resume_session_id = None;
+                if let Some(prompt) = req.fresh_prompt.take() {
+                    req.prompt = prompt;
+                }
+            }
             let Some(reg) = self.registry.get(provider_name) else {
                 continue;
             };
@@ -295,14 +359,14 @@ impl ModelRouter {
                 continue;
             };
 
-            if !rt.breaker.allow_request() {
+            let Some(mut probe) = rt.breaker.acquire_probe() else {
                 last_err = Some(LegatusError::provider_err(
                     provider_name,
                     "circuit breaker open",
                     true,
                 ));
                 continue;
-            }
+            };
 
             // Retry transient errors on the selected provider before failing over to next candidate.
             let attempts = max_retries + 1;
@@ -335,21 +399,51 @@ impl ModelRouter {
                     }
                 };
 
-                rt.in_flight.fetch_add(1, Ordering::Relaxed);
-                let exec_fut = reg.backend.execute(req.clone());
+                let mut assigned = SwarmEvent::new(
+                    mission_id,
+                    SwarmEventKind::AgentAssigned,
+                    format!("{} goes to {provider_name}", req.agent_name),
+                )
+                .with_agent(&req.agent_name)
+                .with_data(json!({
+                    "provider": provider_name,
+                    "model": req.model_override.as_deref().or(reg.backend.default_model()),
+                    "attempt": attempt,
+                }));
+                if let Some(tid) = task_id {
+                    assigned = assigned.with_task(tid);
+                }
+                self.events.emit(assigned);
+
+                let _in_flight = InFlightGuard::new(&rt.in_flight);
                 let outcome = if timeout_secs > 0 {
-                    match tokio::time::timeout(Duration::from_secs(timeout_secs), exec_fut).await {
-                        Ok(res) => res,
-                        Err(_) => Err(LegatusError::Timeout(timeout_secs)),
+                    // Use a child cancel token so timeouts ask the CLI to stop gracefully first.
+                    let mut timed_req = req.clone();
+                    let child_cancel = req.cancel.child_token();
+                    timed_req.cancel = child_cancel.clone();
+                    let exec_fut = reg.backend.execute(timed_req);
+                    tokio::pin!(exec_fut);
+                    tokio::select! {
+                        res = &mut exec_fut => res,
+                        _ = tokio::time::sleep(Duration::from_secs(timeout_secs)) => {
+                            child_cancel.cancel();
+                            let _ = tokio::time::timeout(Duration::from_millis(250), &mut exec_fut).await;
+                            Err(LegatusError::Timeout(timeout_secs))
+                        }
                     }
                 } else {
-                    exec_fut.await
+                    reg.backend.execute(req.clone()).await
                 };
-                rt.in_flight.fetch_sub(1, Ordering::Relaxed);
+                drop(_in_flight);
+                if outcome.is_err()
+                    && let Some(sink) = &req.stream_sink
+                {
+                    sink(StreamSignal::BrokenOff);
+                }
 
                 match outcome {
                     Ok(resp) => {
-                        rt.breaker.record_success();
+                        probe.record_success();
                         if let Some(b) = budget {
                             let _ = b.record(resp.usage.cost_usd);
                         }
@@ -359,7 +453,7 @@ impl ModelRouter {
                         return Err(LegatusError::Cancelled(c));
                     }
                     Err(err) => {
-                        rt.breaker.record_failure();
+                        probe.record_failure();
                         let retryable = err.is_retryable();
                         last_err = Some(err);
 

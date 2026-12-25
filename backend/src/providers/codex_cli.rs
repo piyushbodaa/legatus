@@ -1,16 +1,16 @@
 use crate::config::{ProviderConfig, ProviderKind};
-use crate::error::{LegatusError, Result};
+use crate::error::Result;
 use crate::models::UsageStats;
-use crate::providers::{BackendRequest, BackendResponse, ModelBackend, StreamSignal};
+use crate::providers::cli::{self, CliEvent, CliJob, Text, ToolDone, ToolEvent, Usage};
+use crate::providers::{BackendRequest, BackendResponse, ModelBackend, tool};
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use std::process::Stdio;
-use std::time::Instant;
 use tempfile::NamedTempFile;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-/// First-class driver for OpenAI Codex CLI (`codex exec --json -o <tmpfile> -`).
+const LABEL: &str = "Codex";
+
+/// Runs Codex headless: `codex exec --json`.
 pub struct CodexCliBackend {
     name: String,
     config: ProviderConfig,
@@ -21,173 +21,117 @@ impl CodexCliBackend {
         Self { name, config }
     }
 
-    fn binary_name(&self) -> &str {
+    fn binary(&self) -> &str {
         self.config.binary.as_deref().unwrap_or("codex")
     }
 }
 
-/// Parsed event from a single JSONL line of `codex exec --json`.
-#[derive(Debug, Default, PartialEq)]
-pub struct CodexJsonlEvent {
-    pub thread_id: Option<String>,
-    pub text_delta: Option<String>,
-    pub tool_use: Option<(String, String)>,
-    pub log: Option<String>,
-    pub usage: Option<UsageStats>,
-    pub error: Option<String>,
-}
+/// Reads one line of `codex exec --json`.
+pub fn parse_codex_jsonl_line(line: &str) -> Option<CliEvent> {
+    let val: Value = serde_json::from_str(line.trim()).ok().filter(Value::is_object)?;
+    let string = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+    };
+    let mut ev = CliEvent::default();
 
-/// Pure parser for `codex exec --json` JSONL lines.
-pub fn parse_codex_jsonl_line(line: &str) -> Option<CodexJsonlEvent> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() || !trimmed.starts_with('{') {
-        return None;
-    }
-    let val: Value = serde_json::from_str(trimmed).ok()?;
-    let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    let mut ev = CodexJsonlEvent::default();
-
-    match ev_type {
-        "thread.started" => {
-            ev.thread_id = val
-                .get("thread_id")
-                .and_then(|v| v.as_str())
-                .map(String::from);
-        }
-        "item.started" | "item.updated" => {
-            if let Some(item) = val.get("item") {
-                let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                match item_type {
-                    "command_execution" => {
-                        let cmd = item
-                            .get("command")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("shell")
-                            .to_string();
-                        ev.tool_use = Some(("command_execution".to_string(), cmd));
-                    }
-                    "mcp_tool_call" => {
-                        let tool = item
-                            .get("tool")
-                            .or_else(|| item.get("name"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("mcp")
-                            .to_string();
-                        ev.tool_use = Some(("mcp_tool_call".to_string(), tool));
-                    }
-                    "file_change" => {
-                        let summary = item
-                            .get("changes")
-                            .map(|c| c.to_string())
-                            .unwrap_or_else(|| "file_change".to_string());
-                        ev.tool_use = Some(("file_change".to_string(), truncate_str(&summary, 140)));
-                    }
-                    "reasoning" => {
-                        if let Some(text) = item.get("text").and_then(|v| v.as_str())
-                            && !text.trim().is_empty() {
-                                ev.log = Some(truncate_str(text.trim(), 200));
-                            }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        "item.completed" => {
-            if let Some(item) = val.get("item") {
-                let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                match item_type {
-                    "agent_message" => {
-                        if let Some(text) = extract_item_text(item) {
-                            ev.text_delta = Some(text);
-                        }
-                    }
-                    "command_execution" => {
-                        let cmd = item
-                            .get("command")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("shell");
-                        let exit_code = item
-                            .get("exit_code")
-                            .and_then(|v| v.as_i64())
-                            .map(|c| format!(" (exit {c})"))
-                            .unwrap_or_default();
-                        ev.tool_use = Some((
-                            "command_execution".to_string(),
-                            format!("{cmd}{exit_code}"),
-                        ));
-                    }
-                    "file_change" => {
-                        ev.tool_use = Some((
-                            "file_change".to_string(),
-                            truncate_str(&item.to_string(), 140),
-                        ));
-                    }
-                    _ => {}
-                }
-            }
+    match val.get("type").and_then(Value::as_str).unwrap_or("") {
+        "thread.started" => ev.session_id = string(val.get("thread_id")),
+        kind @ ("item.started" | "item.updated" | "item.completed") => {
+            let item = val.get("item").unwrap_or(&Value::Null);
+            read_item(item, kind, &mut ev);
         }
         "turn.completed" => {
-            if let Some(u) = val.get("usage") {
-                ev.usage = Some(UsageStats {
-                    input_tokens: u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
-                    output_tokens: u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
-                    cached_tokens: u
-                        .get("cached_input_tokens")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0),
-                    cost_usd: 0.0,
-                    num_turns: 1,
-                });
-            }
+            let used = |key: &str| val.pointer(&format!("/usage/{key}")).and_then(Value::as_u64).unwrap_or(0);
+            ev.usage = Some(Usage::Step(UsageStats {
+                input_tokens: used("input_tokens"),
+                output_tokens: used("output_tokens"),
+                cached_tokens: used("cached_input_tokens"),
+                cost_usd: 0.0,
+                num_turns: 1,
+            }));
         }
         "turn.failed" => {
-            let msg = val
-                .pointer("/error/message")
-                .and_then(|v| v.as_str())
-                .map(String::from)
-                .or_else(|| val.get("message").and_then(|v| v.as_str()).map(String::from))
-                .unwrap_or_else(|| "codex turn failed".to_string());
-            ev.error = Some(msg);
+            ev.error = string(val.pointer("/error/message"))
+                .or_else(|| string(val.get("message")))
+                .or_else(|| Some("the turn failed".into()));
         }
         "error" => {
-            let msg = val
-                .get("message")
-                .and_then(|v| v.as_str())
-                .map(String::from)
-                .unwrap_or_else(|| val.to_string());
-            ev.error = Some(msg);
+            ev.error = string(val.get("message")).or_else(|| Some(val.to_string()));
         }
         _ => {}
     }
-
     Some(ev)
 }
 
-fn extract_item_text(item: &Value) -> Option<String> {
-    if let Some(t) = item.get("text").and_then(|v| v.as_str())
-        && !t.is_empty() {
-            return Some(t.to_string());
+fn read_item(item: &Value, event_kind: &str, ev: &mut CliEvent) {
+    let completed = event_kind == "item.completed";
+    let string = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+    };
+    let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+    let name = match kind {
+        "agent_message" => {
+            if completed {
+                let text = string(item.get("text")).or_else(|| {
+                    let parts: Vec<&str> = item
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|c| c.get("text").and_then(Value::as_str))
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    (!parts.is_empty()).then(|| parts.join("\n"))
+                });
+                if let Some(text) = text {
+                    ev.text = Some(Text::Whole(text));
+                }
+            }
+            return;
         }
-    if let Some(arr) = item.get("content").and_then(|v| v.as_array()) {
-        let parts: Vec<&str> = arr
-            .iter()
-            .filter_map(|c| c.get("text").and_then(|t| t.as_str()))
-            .collect();
-        if !parts.is_empty() {
-            return Some(parts.join("\n"));
+        "reasoning" => {
+            match event_kind {
+                "item.started" => ev.thinking = Some(String::new()),
+                "item.completed" => ev.thinking = Some(string(item.get("text")).unwrap_or_default()),
+                _ => {}
+            }
+            return;
         }
-    }
-    None
-}
+        "mcp_tool_call" => string(item.get("tool").or_else(|| item.get("name"))).unwrap_or_else(|| "mcp".into()),
+        // `tool_call` only announces the item that follows it.
+        "command_execution" | "file_change" | "web_search" | "todo_list" => kind.to_string(),
+        _ => return,
+    };
 
-fn truncate_str(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max_chars).collect();
-        out.push_str("...");
-        out
-    }
+    let input = match kind {
+        "mcp_tool_call" => item.get("arguments").cloned().unwrap_or(Value::Null),
+        "file_change" => json!({ "changes": item.get("changes").cloned().unwrap_or(Value::Null) }),
+        _ => item.clone(),
+    };
+    let status = item.get("status").and_then(Value::as_str);
+    let done = completed.then(|| ToolDone {
+        ok: item.get("exit_code").and_then(Value::as_i64).unwrap_or(0) == 0
+            && matches!(status, None | Some("completed" | "success" | "succeeded")),
+        output: item
+            .get("aggregated_output")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|o| tool::output_text(&Value::String(o.to_string())))
+            .or_else(|| item.pointer("/result/content").map(tool::output_text))
+            .or_else(|| string(item.pointer("/error/message")))
+            .or_else(|| item.get("error").filter(|v| !v.is_null()).map(tool::output_text))
+            .unwrap_or_default(),
+    });
+    ev.tools.push(ToolEvent {
+        id: string(item.get("id")).unwrap_or_else(|| name.clone()),
+        summary: tool::summarize(&name, &input),
+        name,
+        done,
+    });
 }
 
 #[async_trait]
@@ -205,48 +149,20 @@ impl ModelBackend for CodexCliBackend {
     }
 
     fn check_ready(&self) -> (bool, String) {
-        let bin = self.binary_name();
-        match which::which(bin) {
-            Ok(path) => (true, format!("CLI binary ready at {}", path.display())),
-            Err(_) => (false, format!("binary '{bin}' not found in PATH")),
-        }
+        cli::presence(self.binary())
     }
 
     async fn execute(&self, req: BackendRequest) -> Result<BackendResponse> {
-        let start = Instant::now();
-        let bin = self.binary_name();
-        let resolved_bin = which::which(bin).map_err(|_| {
-            LegatusError::provider_err(
-                &self.name,
-                format!("Codex CLI binary '{bin}' not found in PATH"),
-                false,
-            )
-        })?;
+        let mut cmd = Command::new(cli::locate(&self.name, LABEL, self.binary())?);
+        let mut temp_files = Vec::new();
+        let answer_temp = NamedTempFile::new()?.into_temp_path();
+        let answer_path = answer_temp.to_path_buf();
+        temp_files.push(answer_temp);
 
-        // Temp file for guaranteed final message capture via `-o <file>`.
-        let output_tmp = NamedTempFile::new()?;
-        let output_path = output_tmp.path().to_path_buf();
-
-        // Optional temp file for `--output-schema <file>` structured JSON output.
-        let _schema_tmp = if let Some(schema) = &req.json_schema {
-            let f = NamedTempFile::new()?;
-            std::fs::write(f.path(), serde_json::to_vec_pretty(schema)?)?;
-            Some(f)
-        } else {
-            None
-        };
-
-        let mut cmd = Command::new(resolved_bin);
         cmd.arg("exec");
-
-        let selected_model = req
-            .model_override
-            .as_deref()
-            .or(self.config.model.as_deref());
-
-        if let Some(session_id) = &req.resume_session_id {
-            // `codex exec resume <SESSION_ID> ...`
-            cmd.arg("resume").arg(session_id);
+        if let Some(session) = &req.resume_session_id {
+            // A resumed thread keeps its own sandbox, folder and worktree.
+            cmd.arg("resume").arg(cli::valid_session_id(session)?);
         } else {
             if let Some(sandbox) = &self.config.sandbox {
                 cmd.arg("--sandbox").arg(sandbox);
@@ -257,187 +173,47 @@ impl ModelBackend for CodexCliBackend {
             if let Some(dir) = &req.working_dir {
                 cmd.arg("-C").arg(dir);
             }
-            if let Some(schema_file) = &_schema_tmp {
-                cmd.arg("--output-schema").arg(schema_file.path());
+            if let Some(schema) = &req.json_schema {
+                let file = NamedTempFile::new()?;
+                std::fs::write(file.path(), serde_json::to_vec(schema)?)?;
+                let schema_temp = file.into_temp_path();
+                cmd.arg("--output-schema").arg(&*schema_temp);
+                temp_files.push(schema_temp);
             }
         }
-
-        if let Some(model) = selected_model {
+        let model = req.model_override.clone().or_else(|| self.config.model.clone());
+        if let Some(model) = &model {
             cmd.arg("--model").arg(model);
         }
-
         if let Some(effort) = &self.config.effort {
             cmd.arg("--effort").arg(effort);
         }
-
         if self.config.skip_git_repo_check {
             cmd.arg("--skip-git-repo-check");
         }
-
         if self.config.ephemeral {
             cmd.arg("--ephemeral");
         }
-
-        cmd.arg("--json")
-            .arg("-o")
-            .arg(&output_path);
-
-        for extra in &self.config.extra_args {
-            cmd.arg(extra);
-        }
-
-        // `-` reads the prompt cleanly from stdin.
+        cmd.arg("--json").arg("-o").arg(&answer_path);
+        cmd.args(&self.config.extra_args);
+        // The prompt comes from standard input, so its length does not matter.
         cmd.arg("-");
-
         if let Some(dir) = &req.working_dir {
             cmd.current_dir(dir);
         }
 
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        let full_prompt = match &req.system_prompt {
-            Some(sys) if !sys.trim().is_empty() => {
-                format!("<system_instructions>\n{}\n</system_instructions>\n\n{}", sys.trim(), req.prompt)
-            }
-            _ => req.prompt.clone(),
-        };
-
-        let mut child = cmd.spawn().map_err(|e| {
-            LegatusError::provider_err(&self.name, format!("failed spawning codex CLI: {e}"), true)
-        })?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            let bytes = full_prompt.into_bytes();
-            tokio::spawn(async move {
-                let _ = stdin.write_all(&bytes).await;
-                let _ = stdin.shutdown().await;
-            });
+        CliJob {
+            provider: &self.name,
+            label: LABEL,
+            command: cmd,
+            stdin: Some(cli::with_instructions(&req)),
+            parse: parse_codex_jsonl_line,
+            model,
+            answer_file: Some(answer_path),
+            prefer_last_message: true,
+            temp_files,
         }
-
-        let stdout = child.stdout.take().ok_or_else(|| {
-            LegatusError::provider_err(&self.name, "failed capturing codex stdout", false)
-        })?;
-        let stderr = child.stderr.take().ok_or_else(|| {
-            LegatusError::provider_err(&self.name, "failed capturing codex stderr", false)
-        })?;
-
-        let stderr_task = tokio::spawn(async move {
-            let mut buf = String::new();
-            let mut r = stderr;
-            let _ = r.read_to_string(&mut buf).await;
-            buf
-        });
-
-        let mut reader = BufReader::new(stdout).lines();
-        let mut thread_id: Option<String> = req.resume_session_id.clone();
-        let mut collected_messages: Vec<String> = Vec::new();
-        let mut usage = UsageStats::default();
-        let mut stream_error: Option<String> = None;
-
-        loop {
-            tokio::select! {
-                _ = req.cancel.cancelled() => {
-                    let _ = child.kill().await;
-                    return Err(LegatusError::Cancelled(format!("codex CLI worker '{}' cancelled", req.agent_name)));
-                }
-                line_res = reader.next_line() => {
-                    match line_res {
-                        Ok(Some(line)) => {
-                            if let Some(ev) = parse_codex_jsonl_line(&line) {
-                                if let Some(tid) = ev.thread_id {
-                                    if let Some(sink) = &req.stream_sink {
-                                        sink(StreamSignal::SessionStarted(tid.clone()));
-                                    }
-                                    thread_id = Some(tid);
-                                }
-                                if let Some(delta) = ev.text_delta {
-                                    if let Some(sink) = &req.stream_sink {
-                                        sink(StreamSignal::TextDelta(delta.clone()));
-                                    }
-                                    collected_messages.push(delta);
-                                }
-                                if let Some((tool_name, summary)) = ev.tool_use
-                                    && let Some(sink) = &req.stream_sink {
-                                        sink(StreamSignal::ToolUse { name: tool_name, summary });
-                                    }
-                                if let Some(log) = ev.log
-                                    && let Some(sink) = &req.stream_sink {
-                                        sink(StreamSignal::Log(log));
-                                    }
-                                if let Some(u) = ev.usage {
-                                    usage.add_assign(&u);
-                                }
-                                if let Some(err) = ev.error {
-                                    stream_error = Some(err);
-                                }
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(e) => {
-                            let _ = child.kill().await;
-                            return Err(LegatusError::provider_err(
-                                &self.name,
-                                format!("error reading codex stdout: {e}"),
-                                true,
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-
-        let status = child.wait().await.map_err(|e| {
-            LegatusError::provider_err(&self.name, format!("failed waiting on codex CLI: {e}"), true)
-        })?;
-        let stderr_text = stderr_task.await.unwrap_or_default();
-
-        if let Some(err_msg) = stream_error {
-            let retryable = is_retryable(&err_msg);
-            return Err(LegatusError::provider_err(&self.name, err_msg, retryable));
-        }
-
-        if !status.success() {
-            let msg = if !stderr_text.trim().is_empty() {
-                stderr_text.trim().to_string()
-            } else {
-                format!("codex CLI exited with status {status}")
-            };
-            let retryable = is_retryable(&msg);
-            return Err(LegatusError::provider_err(&self.name, msg, retryable));
-        }
-
-        // Prefer `-o <file>` output if present and non-empty; fall back to collected JSONL messages.
-        let file_content = std::fs::read_to_string(&output_path).unwrap_or_default();
-        let content = if !file_content.trim().is_empty() {
-            file_content.trim().to_string()
-        } else {
-            collected_messages.join("\n\n").trim().to_string()
-        };
-
-        Ok(BackendResponse {
-            provider: self.name.clone(),
-            model: selected_model.unwrap_or("codex-cli").to_string(),
-            content,
-            session_id: thread_id,
-            usage,
-            duration_ms: start.elapsed().as_millis() as u64,
-            raw_metadata: json!({
-                "cli": "codex",
-                "stderr_len": stderr_text.len(),
-            }),
-        })
+        .run(&req)
+        .await
     }
-}
-
-fn is_retryable(msg: &str) -> bool {
-    let lower = msg.to_lowercase();
-    lower.contains("rate limit")
-        || lower.contains("429")
-        || lower.contains("overloaded")
-        || lower.contains("timeout")
-        || lower.contains("503")
-        || lower.contains("connection")
 }

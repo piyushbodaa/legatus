@@ -1,257 +1,264 @@
-//! Exact GrokNight theme, glyphs, color blending, and diagonal shimmer math
-//! ported from xAI's open-source `xai-org/grok-build` (`groknight.rs`, `glyphs.rs`, `logo.rs`).
+//! Colours. A quiet dark ground, a few accents, and one red that belongs to the standard.
 
-use crate::models::{BoardAgentState, BoardStatus};
-use ratatui::style::{Color, Style};
-use std::sync::OnceLock;
-use std::time::Instant;
+use crate::army::Cohort;
+use crate::config::ProviderKind;
+use ratatui::buffer::Buffer;
+use ratatui::style::{Color, Modifier, Style};
 
-const fn rgb(r: u8, g: u8, b: u8) -> Color {
-    Color::Rgb(r, g, b)
+const fn rgb(hex: u32) -> Color {
+    Color::Rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }
 
-/// Exact Grok Build (`groknight.rs`) palette — neutral gray base anchored at `#141414` / `#e1e1e1`
-/// paired with TokyoNight Night accents.
-#[allow(dead_code)]
-pub struct Theme;
+pub const GROUND: Color = rgb(0x141414);
+pub const RAISED: Color = rgb(0x1b1b1c);
+pub const HOVER: Color = rgb(0x242425);
 
-#[allow(dead_code)]
-impl Theme {
-    // ── Backgrounds (groknight.rs) ───────────────────────────────────────
-    pub const BG_TERMINAL: Color = rgb(10, 10, 10); // #0a0a0a
-    pub const BG_DARKEST: Color = rgb(12, 12, 12); // #0c0c0c
-    pub const BG_STORM_DARK: Color = rgb(17, 17, 17); // #111111
-    pub const BG_BASE: Color = rgb(20, 20, 20); // #141414, main canvas bg
-    pub const BG_DARK: Color = rgb(28, 28, 28); // #1c1c1c, code blocks / elevated cards
-    pub const BG_HIGHLIGHT: Color = rgb(36, 36, 36); // #242424, selected row / menu highlight
-    pub const BG_HOVER: Color = rgb(44, 44, 44); // #2c2c2c
-    pub const BG_VISUAL: Color = rgb(54, 54, 54); // #363636
+pub const LINE: Color = rgb(0x2a2a2d);
+pub const EDGE: Color = rgb(0x3a3a3f);
+pub const EDGE_ACTIVE: Color = rgb(0x5a5a62);
 
-    // ── Borders (groknight.rs) ───────────────────────────────────────────
-    pub const HOVER_BORDER: Color = rgb(30, 30, 34); // #1e1e22
-    pub const PROMPT_BORDER: Color = rgb(50, 50, 55); // #323237
-    pub const SELECTION_BORDER: Color = rgb(60, 60, 65); // #3c3c41
-    pub const PROMPT_BORDER_ACTIVE: Color = rgb(80, 80, 88); // #505058
+pub const BRIGHT: Color = rgb(0xf0ede4);
+pub const TEXT: Color = rgb(0xd2d2d0);
+pub const SOFT: Color = rgb(0x9a9a98);
+pub const DIM: Color = rgb(0x6e6e70);
+pub const FAINT: Color = rgb(0x4a4a4d);
 
-    // ── Text / Grays (groknight.rs) ──────────────────────────────────────
-    pub const TEXT_PRIMARY: Color = rgb(225, 225, 225); // #e1e1e1
-    pub const TEXT_SECONDARY: Color = rgb(200, 200, 200); // #c8c8c8
-    pub const GRAY_BRIGHT: Color = rgb(120, 120, 120); // #787878 (DARK5)
-    pub const GRAY: Color = rgb(108, 108, 108); // #6c6c6c (COMMENT)
-    pub const DARK3: Color = rgb(90, 90, 90); // #5a5a5a
-    pub const GRAY_DIM: Color = rgb(88, 88, 88); // #585858
-    pub const FG_GUTTER: Color = rgb(65, 65, 65); // #414141
+/// The red of the standard. Only ever used for what is Legatus itself.
+pub const RED: Color = rgb(0xe5533a);
+pub const RED_DEEP: Color = rgb(0xa02412);
+pub const RED_LIT: Color = rgb(0xf0664a);
+pub const POLE: Color = rgb(0xb9b3a4);
 
-    // ── Accents (TokyoNight Night from groknight.rs) ─────────────────────
-    pub const BLUE: Color = rgb(122, 162, 247); // #7aa2f7 — accent_system, fuzzy_accent
-    pub const BLUE0: Color = rgb(61, 89, 161); // #3d59a1
-    pub const BLUE1: Color = rgb(58, 149, 171); // #3a95ab — md_code
-    pub const CYAN: Color = rgb(125, 207, 255); // #7dcfff — running
-    pub const GREEN: Color = rgb(158, 206, 106); // #9ece6a — accent_success
-    pub const GREEN1: Color = rgb(115, 218, 202); // #73daca
-    pub const MAGENTA: Color = rgb(187, 154, 247); // #bb9af7 — accent_assistant / running / verify
-    pub const ORANGE: Color = rgb(255, 158, 100); // #ff9e64 — path
-    pub const PURPLE: Color = rgb(157, 124, 216); // #9d7cd8
-    pub const RED: Color = rgb(247, 118, 142); // #f7768e — accent_error
-    pub const TEAL: Color = rgb(26, 188, 156); // #1abc9c — accent_model, h1
-    pub const YELLOW: Color = rgb(224, 175, 104); // #e0af68 — command, warning
-    pub const ACCENT_PLAN: Color = rgb(255, 219, 141); // #ffdb8d
-    pub const LINK_FG: Color = rgb(122, 166, 218); // #7aa6da
+pub const GOOD: Color = rgb(0x9ece6a);
+pub const WARN: Color = rgb(0xe0af68);
+pub const BAD: Color = rgb(0xf7768e);
+pub const LINK: Color = rgb(0x7aa2f7);
+pub const CODE: Color = rgb(0xa9b8e8);
 
-    // ── Exact Grok Build semantic aliases ────────────────────────────────
-    pub const ACCENT_USER: Color = Self::TEXT_SECONDARY;
-    pub const ACCENT_ASSISTANT: Color = Self::MAGENTA;
-    pub const ACCENT_RUNNING: Color = Self::MAGENTA;
-    pub const ACCENT_TOOL: Color = Self::GRAY_BRIGHT;
-    pub const ACCENT_SYSTEM: Color = Self::BLUE;
-    pub const ACCENT_SUCCESS: Color = Self::GREEN;
-    pub const ACCENT_ERROR: Color = Self::RED;
-    pub const ACCENT_MODEL: Color = Self::TEAL;
-    pub const WARNING: Color = Self::YELLOW;
-
-    pub fn cli_color(route_or_provider: &str) -> Color {
-        let lower = route_or_provider.to_lowercase();
-        if lower.contains("grok") {
-            Self::MAGENTA
-        } else if lower.contains("codex") || lower.contains("openai") {
-            Self::GREEN
-        } else if lower.contains("claude") || lower.contains("anthropic") {
-            Self::ORANGE
-        } else if lower.contains("agy") || lower.contains("gemini") {
-            Self::BLUE
-        } else if lower.contains("muse") {
-            Self::TEAL
-        } else if lower.contains("hermes") {
-            Self::YELLOW
-        } else if lower.contains("mock") || lower.contains("ollama") {
-            Self::GRAY_BRIGHT
-        } else {
-            Self::CYAN
-        }
-    }
-
-    pub fn cli_short_name(route_or_provider: &str) -> &'static str {
-        let lower = route_or_provider.to_lowercase();
-        if lower.contains("grok") {
-            "grok"
-        } else if lower.contains("codex") {
-            "codex"
-        } else if lower.contains("claude") {
-            "claude"
-        } else if lower.contains("agy") {
-            "agy"
-        } else if lower.contains("muse") {
-            "muse"
-        } else if lower.contains("hermes") {
-            "hermes"
-        } else if lower.contains("openai") {
-            "openai"
-        } else if lower.contains("anthropic") {
-            "anthropic"
-        } else if lower.contains("gemini") {
-            "gemini"
-        } else if lower.contains("ollama") {
-            "ollama"
-        } else if lower.contains("mock") {
-            "sim"
-        } else {
-            "swarm"
-        }
-    }
-
-    pub fn department_color(dept: &str) -> Color {
-        match dept.to_lowercase().as_str() {
-            "epd" | "engineering" | "core" | "core product" => Self::ORANGE,
-            "product" | "design" | "growth" => Self::MAGENTA,
-            "security" | "qa" | "trust" => Self::RED,
-            "ops" | "operations" | "devops" | "infra" => Self::TEAL,
-            "sales" | "marketing" => Self::BLUE,
-            "admin" | "finance" => Self::YELLOW,
-            _ => Self::GREEN1,
-        }
-    }
-
-    pub fn agent_state_color(state: BoardAgentState) -> Color {
-        match state {
-            BoardAgentState::Working => Self::ACCENT_RUNNING,
-            BoardAgentState::Waiting => Self::GRAY_DIM,
-            BoardAgentState::Paused => Self::WARNING,
-            BoardAgentState::Stopped => Self::ACCENT_ERROR,
-        }
-    }
-
-    pub fn board_status_style(status: BoardStatus) -> Style {
-        match status {
-            BoardStatus::Active => Style::default().fg(Self::ACCENT_SUCCESS),
-            BoardStatus::Paused => Style::default().fg(Self::WARNING),
-            BoardStatus::Stopped => Style::default().fg(Self::ACCENT_ERROR),
-        }
+/// Each cohort keeps one colour everywhere, so a glance shows who is at work.
+pub fn cohort(cohort: Option<&Cohort>) -> Color {
+    let Some(cohort) = cohort else { return SOFT };
+    match (cohort.id.as_str(), cohort.kind) {
+        ("claude", _) => rgb(0xff9e64),
+        ("codex", _) => rgb(0x9ece6a),
+        ("grok", _) => rgb(0xbb9af7),
+        ("antigravity", _) => rgb(0x7aa2f7),
+        ("muse", _) => rgb(0x73daca),
+        ("hermes", _) => rgb(0xe0af68),
+        ("opencode", _) => rgb(0x7dcfff),
+        (_, ProviderKind::CustomCli) => rgb(0x9d7cd8),
+        _ => SOFT,
     }
 }
 
-/// Exact chrome glyphs from `xai-grok-pager-render/src/glyphs.rs`.
-#[allow(dead_code)]
-pub mod glyphs {
-    pub const PROMPT_ARROW: &str = "\u{276F} "; // "❯ "
-    pub const SELECTION_BAR: &str = "\u{2759}"; // "❙"
-    pub const DIAMOND_FILLED: &str = "\u{25C6}"; // "◆"
-    pub const DIAMOND_HOLLOW: &str = "\u{25C7}"; // "◇"
-    pub const DIAMOND_DOTTED: &str = "\u{25C8}"; // "◈"
-    pub const CHECK_MARK: &str = "\u{2713}"; // "✓"
-    pub const BALLOT_X: &str = "\u{2717}"; // "✗"
-    pub const TOKEN_ARROW: &str = "\u{21E3}"; // "⇣"
-    pub const BRANCH_ICON: &str = "\u{2387}"; // "⎇"
-    pub const BRAILLE_SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-    pub const MONITOR_FRAMES: &[&str] = &["○", "◎", "◉", "◎"];
+pub fn fg(color: Color) -> Style {
+    Style::new().fg(color)
+}
 
-    pub fn spinner(tick: u64) -> &'static str {
-        BRAILLE_SPINNER[(tick as usize) % BRAILLE_SPINNER.len()]
+pub fn bold(color: Color) -> Style {
+    Style::new().fg(color).add_modifier(Modifier::BOLD)
+}
+
+fn parts(color: Color) -> Option<(f32, f32, f32)> {
+    match color {
+        Color::Rgb(r, g, b) => Some((r.into(), g.into(), b.into())),
+        _ => None,
     }
 }
 
-/// Exact Grok Build orbital Braille emblem (`logo07.txt` style) — compact 7×14 Braille ring + slash,
-/// rendered with Grok Build's exact diagonal raised-cosine shimmer animation (`welcome/logo.rs`).
-pub const HERO_LOGO_BRAILLE: &[&str] = &[
-    "⠀⠀⠀⠀⠀⠀⣀⣀⡀⠀⠀⠀⢀⠄",
-    "⠀⠀⠀⣠⣾⠿⠛⠛⠛⠛⢀⡴⠁⠀",
-    "⠀⠀⣼⡟⠁⠀⠀⠀⢀⡴⠻⣿⡀⠀",
-    "⠀⠀⣿⡇⠀⠀⠀⠔⠁⠀⠀⣿⡇⠀",
-    "⠀⠀⢹⣷⠀⠀⠀⠀⠀⢀⣴⡿⠀⠀",
-    "⠀⢀⠞⠁⠠⢶⣶⣶⣶⠿⠋⠀⠀⠀",
-    "⠐⠁⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀⠀",
-];
-
-pub fn anim_phase_secs() -> f32 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_secs_f32()
-}
-
-/// Exact shimmer curve from `xai-grok-pager/src/views/welcome/logo.rs`:
-/// a raised-cosine sheen sweeps bottom-left → top-right over 1.3s every 4s cycle with a gentle 5s breath.
-pub fn shine_opacity(diag: f32, secs: f32) -> f32 {
-    const BAND: f32 = 0.38;
-    const CYCLE: f32 = 4.0;
-    const SWEEP_FRAC: f32 = 0.32;
-    const SHINE: f32 = 0.33;
-    const PULSE: f32 = 0.06;
-    const PULSE_SECS: f32 = 5.0;
-
-    let p = (secs % CYCLE) / CYCLE;
-    let q = (p / SWEEP_FRAC).min(1.0);
-    let band_pos = -BAND + q * (1.0 + 2.0 * BAND);
-    let pulse = PULSE * (0.5 - 0.5 * (std::f32::consts::TAU * secs / PULSE_SECS).cos());
-
-    let d = (diag - band_pos).abs();
-    let shine = if d < BAND {
-        0.5 * (1.0 + (std::f32::consts::PI * d / BAND).cos())
-    } else {
-        0.0
+/// From `a` to `b`, with `t` between 0 and 1.
+pub fn mix(a: Color, b: Color, t: f32) -> Color {
+    let (Some(a_rgb), Some(b_rgb)) = (parts(a), parts(b)) else {
+        return if t < 0.5 { a } else { b };
     };
-    (pulse + SHINE * shine).clamp(0.0, 1.0)
+    let t = t.clamp(0.0, 1.0);
+    let at = |x: f32, y: f32| (x + (y - x) * t).round() as u8;
+    Color::Rgb(at(a_rgb.0, b_rgb.0), at(a_rgb.1, b_rgb.1), at(a_rgb.2, b_rgb.2))
 }
 
-/// Linear RGB blend matching `xai-grok-pager-render/src/render/color.rs`.
-pub fn blend_color(base: Color, target: Color, alpha: f32) -> Color {
-    let a = alpha.clamp(0.0, 1.0);
-    if let (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) = (base, target) {
-        let lerp = |c1: u8, c2: u8| -> u8 {
-            ((c1 as f32) + ((c2 as f32) - (c1 as f32)) * a).round() as u8
-        };
-        Color::Rgb(lerp(r1, r2), lerp(g1, g2), lerp(b1, b2))
-    } else {
-        base
+/// How many colours the terminal can show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Depth {
+    Full,
+    Indexed,
+    Basic,
+    None,
+}
+
+impl Depth {
+    pub fn detect() -> Self {
+        Self::from_env(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
     }
-}
 
-/// Format compact current directory path like Grok Build's `location.rs` (`~/Legatus/backend`).
-pub fn display_cwd() -> String {
-    let cwd = std::env::current_dir()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|_| ".".to_string());
-    if let Ok(home) = std::env::var("HOME")
-        && let Some(stripped) = cwd.strip_prefix(&home)
-    {
-        return format!("~{stripped}");
+    fn from_env(var: impl Fn(&str) -> Option<String>) -> Self {
+        if var("NO_COLOR").is_some() {
+            return Self::None;
+        }
+        let term = var("TERM").unwrap_or_default();
+        let full = |v: &str| matches!(v, "truecolor" | "24bit");
+        let modern = ["kitty", "ghostty", "alacritty", "foot", "wezterm", "direct", "contour"];
+        if var("COLORTERM").is_some_and(|v| full(&v))
+            || modern.iter().any(|name| term.contains(name))
+            || var("WT_SESSION").is_some()
+            || matches!(var("TERM_PROGRAM").as_deref(), Some("iTerm.app" | "vscode" | "WezTerm" | "ghostty"))
+        {
+            Self::Full
+        } else if term.contains("256") || cfg!(windows) {
+            Self::Indexed
+        } else {
+            Self::Basic
+        }
     }
-    cwd
-}
 
-/// Detect current git branch without blocking (reads `.git/HEAD` directly if present).
-pub fn detect_git_branch() -> Option<String> {
-    let mut dir = std::env::current_dir().ok()?;
-    loop {
-        let head = dir.join(".git").join("HEAD");
-        if head.is_file() {
-            let content = std::fs::read_to_string(head).ok()?;
-            let trimmed = content.trim();
-            if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
-                return Some(branch.to_string());
+    /// Bring a finished frame down to the colours the terminal has.
+    pub fn settle(self, buffer: &mut Buffer) {
+        if self == Self::Full {
+            return;
+        }
+        for cell in &mut buffer.content {
+            // Without quiet grounds, what is chosen has to stand out in another way, and in
+            // one piece. Every colour on it would turn into a patch of its own.
+            if cell.bg == HOVER && self != Self::Indexed {
+                if self == Self::Basic {
+                    (cell.fg, cell.bg) = (Color::Black, Color::Gray);
+                } else {
+                    (cell.fg, cell.bg) = (Color::Reset, Color::Reset);
+                    cell.modifier.insert(Modifier::REVERSED);
+                }
+                continue;
             }
-            return Some(trimmed.chars().take(7).collect());
-        }
-        if !dir.pop() {
-            break;
+            let picture = cell.symbol() == "▀" && !is_quiet(cell.bg);
+            cell.fg = self.nearest(cell.fg, false);
+            cell.bg = self.nearest(cell.bg, !picture);
+            // Two halves of one colour are a whole. Without colours the lower one would vanish.
+            if picture && cell.fg == cell.bg {
+                cell.set_char('█');
+            }
         }
     }
-    None
+
+    pub fn nearest(self, color: Color, ground: bool) -> Color {
+        let Some((r, g, b)) = parts(color) else { return color };
+        match self {
+            Self::Full => color,
+            Self::Indexed => Color::Indexed(indexed(r, g, b)),
+            Self::None => Color::Reset,
+            // Sixteen colours have no quiet greys. Black at least carries every other colour.
+            Self::Basic if ground => Color::Black,
+            Self::Basic => basic(r, g, b),
+        }
+    }
+}
+
+fn indexed(r: f32, g: f32, b: f32) -> u8 {
+    const STEPS: [f32; 6] = [0.0, 95.0, 135.0, 175.0, 215.0, 255.0];
+    // There is nothing between 0 and 95. A deep red that gets only its green rounded up is
+    // brown, so the reds of the standard have a scale of their own.
+    if r > 110.0 && r > 2.0 * g.max(b) {
+        return match r as u8 {
+            ..=150 => 88,
+            151..=184 => 124,
+            185..=211 => 160,
+            212..=231 => 167,
+            _ => 203,
+        };
+    }
+    let step = |v: f32| {
+        (0..6).min_by(|&x, &y| (STEPS[x] - v).abs().total_cmp(&(STEPS[y] - v).abs())).unwrap_or(0)
+    };
+    let far = |x: f32, y: f32, z: f32| (x - r).powi(2) + (y - g).powi(2) + (z - b).powi(2);
+    let (ri, gi, bi) = (step(r), step(g), step(b));
+    let grey = (((r + g + b) / 3.0 - 8.0) / 10.0).round().clamp(0.0, 23.0);
+    let level = 8.0 + grey * 10.0;
+    if far(level, level, level) <= far(STEPS[ri], STEPS[gi], STEPS[bi]) {
+        232 + grey as u8
+    } else {
+        (16 + 36 * ri + 6 * gi + bi) as u8
+    }
+}
+
+fn basic(r: f32, g: f32, b: f32) -> Color {
+    let (high, low) = (r.max(g).max(b), r.min(g).min(b));
+    if high - low < 40.0 {
+        return match high as u8 {
+            0..=130 => Color::DarkGray,
+            131..=220 => Color::Gray,
+            _ => Color::White,
+        };
+    }
+    let turn = match high {
+        _ if high == r => (g - b) / (high - low),
+        _ if high == g => 2.0 + (b - r) / (high - low),
+        _ => 4.0 + (r - g) / (high - low),
+    };
+    let bright = high > 190.0;
+    let (deep, lit) = match (turn * 60.0).rem_euclid(360.0) as u16 {
+        28..70 => (Color::Yellow, Color::LightYellow),
+        70..165 => (Color::Green, Color::LightGreen),
+        165..205 => (Color::Cyan, Color::LightCyan),
+        // Plain blue on black can hardly be read.
+        205..250 => (Color::LightBlue, Color::LightBlue),
+        250..340 => (Color::Magenta, Color::LightMagenta),
+        _ => (Color::Red, Color::LightRed),
+    };
+    if bright { lit } else { deep }
+}
+
+/// A ground, as opposed to the lower half of something that is drawn with blocks.
+fn is_quiet(color: Color) -> bool {
+    parts(color).is_none_or(|(r, g, b)| r.max(g).max(b) < 80.0 && r.max(g).max(b) - r.min(g).min(b) < 12.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn depth(vars: &[(&str, &str)]) -> Depth {
+        Depth::from_env(|n| vars.iter().find(|(k, _)| *k == n).map(|(_, v)| v.to_string()))
+    }
+
+    #[test]
+    fn colours_follow_the_terminal() {
+        assert_eq!(depth(&[("TERM", "xterm-256color")]), Depth::Indexed);
+        assert_eq!(depth(&[("TERM", "xterm-256color"), ("COLORTERM", "truecolor")]), Depth::Full);
+        assert_eq!(depth(&[("TERM", "xterm-kitty")]), Depth::Full);
+        assert_eq!(depth(&[("TERM", "vt100")]), Depth::Basic);
+        assert_eq!(depth(&[("TERM", "xterm-kitty"), ("NO_COLOR", "1")]), Depth::None);
+    }
+
+    #[test]
+    fn colours_stay_recognisable_with_fewer_of_them() {
+        assert_eq!(Depth::Indexed.nearest(GROUND, true), Color::Indexed(233));
+        assert_eq!(Depth::Basic.nearest(RED, false), Color::LightRed);
+        assert_eq!(Depth::Basic.nearest(RED_DEEP, false), Color::Red);
+        assert_eq!(Depth::Basic.nearest(GOOD, false), Color::LightGreen);
+        assert_eq!(Depth::Basic.nearest(WARN, false), Color::LightYellow);
+        assert_eq!(Depth::Basic.nearest(LINK, false), Color::LightBlue);
+        assert_eq!(Depth::Basic.nearest(rgb(0xbb9af7), false), Color::LightMagenta);
+        assert_eq!(Depth::Basic.nearest(TEXT, false), Color::Gray);
+        assert_eq!(Depth::None.nearest(RED, false), Color::Reset);
+        // Every red of the standard stays a red: the cube's reds have as much green as blue.
+        for step in 0..=10 {
+            let Color::Indexed(n) = Depth::Indexed.nearest(mix(RED_DEEP, RED_LIT, step as f32 / 10.0), false) else {
+                panic!("not one of the 256");
+            };
+            assert_eq!((n - 16) / 6 % 6, (n - 16) % 6, "{n}");
+        }
+    }
+
+    #[test]
+    fn a_picture_stays_whole_and_a_choice_stays_visible_without_colours() {
+        for depth in [Depth::Basic, Depth::None] {
+            let mut buffer = Buffer::empty(ratatui::layout::Rect::new(0, 0, 4, 1));
+            buffer[(0, 0)].set_char('▀').set_fg(RED).set_bg(RED_LIT);
+            buffer[(1, 0)].set_char('▀').set_fg(RED).set_bg(GROUND);
+            buffer[(2, 0)].set_char('a').set_fg(RED).set_bg(HOVER);
+            buffer[(3, 0)].set_char('b').set_fg(DIM).set_bg(HOVER);
+            depth.settle(&mut buffer);
+            assert_eq!(buffer[(0, 0)].symbol(), "█", "{depth:?}");
+            assert_eq!(buffer[(1, 0)].symbol(), "▀", "{depth:?}");
+            assert_eq!(buffer[(2, 0)].style(), buffer[(3, 0)].style(), "{depth:?}");
+            assert_ne!(buffer[(2, 0)].style(), buffer[(1, 0)].style(), "{depth:?}");
+        }
+    }
 }

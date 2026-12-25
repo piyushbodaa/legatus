@@ -257,7 +257,13 @@ function begin() {
   addEventListener('pointerdown', notice, { passive: true });
   root.addEventListener('pointerleave', () => legion.notice(null));
   document.addEventListener('visibilitychange', () => legion.pause(document.hidden));
-  canvas.addEventListener('webglcontextlost', () => { root.dataset.field = 'picture'; });
+  canvas.addEventListener('webglcontextlost', () => {
+    root.dataset.field = 'picture';
+    legion.pause(true);
+    clear();
+    form.hidden = true;
+    labels.classList.remove('shown');
+  });
 
   /* -------------------------------------------------------------------------------- curtain */
 

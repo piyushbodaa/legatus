@@ -1,0 +1,410 @@
+//! Everything the screen has to wait for happens here, away from it: reading the
+//! database, listening to the engine, and carrying out orders.
+
+use crate::army::{Army, Formation, Standing, address};
+use crate::models::{
+    CreateMissionRequest, EnlistAgentRequest, PostBoardMessageRequest, SwarmEvent, SwarmEventKind,
+    TaskNodeSpec, Topology,
+};
+use crate::orchestrator::OrchestratorEngine;
+use crate::store::CampaignSummary;
+use crate::tui::model::{Campaign, Extra, Tone, readable_error};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::Sender;
+use std::time::Duration;
+use tokio::runtime::Handle;
+use tokio::sync::broadcast::error::RecvError;
+
+/// Something for the screen to react to.
+pub enum Msg {
+    Input(crossterm::event::Event),
+    Event(Box<(SwarmEvent, Extra)>),
+    /// Events went by too fast to follow. What is on screen has to be read again.
+    Missed,
+    Camp(Vec<CampaignSummary>),
+    /// A campaign was read, or an order was accepted and this is its campaign.
+    Opened(u64, Box<Campaign>),
+    /// Blackboard notes fetched asynchronously for `/notes`.
+    Notes(Vec<(String, String, String)>),
+    /// An order went out to a campaign that is on screen already.
+    Sent,
+    Failed(Job, String),
+    Notice(Tone, String),
+    /// The version of a cohort's CLI.
+    Version(String, String),
+    Branch(PathBuf, Option<String>),
+    /// The terminal was closed, or Legatus was told to stop.
+    HangUp,
+}
+
+/// What did not work, which decides what has to be put right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Job {
+    /// Reading a campaign to show it.
+    Open,
+    /// An order that starts a campaign.
+    Start,
+    /// An order to a campaign that is there.
+    Send,
+    Other,
+}
+
+/// Where an order goes.
+#[derive(Debug, Clone)]
+pub enum Target {
+    New,
+    /// The same campaign, once its latest mission is over.
+    FollowUp { mission: String },
+    Board { id: String, handles: Vec<String> },
+}
+
+#[derive(Clone)]
+pub struct Feed {
+    pub engine: OrchestratorEngine,
+    pub army: Arc<Army>,
+    pub tx: Sender<Msg>,
+    runtime: Handle,
+}
+
+impl Feed {
+    pub fn start(engine: OrchestratorEngine, army: Arc<Army>, tx: Sender<Msg>, runtime: Handle) -> Self {
+        let feed = Self { engine, army, tx, runtime };
+        let mut events = feed.engine.events.subscribe();
+        let listener = feed.clone();
+        feed.runtime.spawn(async move {
+            loop {
+                let msg = match events.recv().await {
+                    Ok(event) => {
+                        let fetcher = listener.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            let extra = fetcher.extra(&event);
+                            (event, extra)
+                        })
+                        .await
+                        {
+                            Ok(pair) => Msg::Event(Box::new(pair)),
+                            Err(_) => Msg::Missed,
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => Msg::Missed,
+                    Err(RecvError::Closed) => return,
+                };
+                if listener.tx.send(msg).is_err() {
+                    return;
+                }
+            }
+        });
+        feed
+    }
+
+    fn extra(&self, event: &SwarmEvent) -> Extra {
+        use SwarmEventKind as Kind;
+        let store = &self.engine.store;
+        let id = event.mission_id.as_str();
+        let found = match event.kind {
+            Kind::MissionCreated | Kind::MissionCompleted | Kind::MissionFailed | Kind::MissionCancelled => {
+                store.get_mission(id).map(|m| Extra::Mission(Box::new(m)))
+            }
+            Kind::TaskQueued | Kind::TaskSpawned | Kind::TaskCompleted | Kind::TaskFailed => {
+                store.get_task(event.task_id.as_deref().unwrap_or_default()).map(|t| Extra::Task(Box::new(t)))
+            }
+            Kind::BoardMessagePosted => {
+                let seq = event.data["seq"].as_u64().unwrap_or(1);
+                store.list_board_messages(id, seq.saturating_sub(1), 1).map(|mut found| match found.pop() {
+                    Some(message) => Extra::Message(Box::new(message)),
+                    None => Extra::None,
+                })
+            }
+            Kind::BoardAgentEnlisted | Kind::BoardAgentStateChanged => {
+                let handle = event.data["handle"].as_str().unwrap_or_default();
+                store.get_board_agent(id, handle).map(|a| Extra::Member(Box::new(a)))
+            }
+            Kind::BoardStatusChanged => store.get_board(id).map(|b| Extra::Board(Box::new(b))),
+            _ => Ok(Extra::None),
+        };
+        found.unwrap_or_default()
+    }
+
+    /// Do something slow, and send what comes of it.
+    fn work(&self, kind: Job, job: impl FnOnce(&Self) -> crate::error::Result<Option<Msg>> + Send + 'static) {
+        let feed = self.clone();
+        self.runtime.spawn_blocking(move || {
+            // The engine starts agents on the runtime this thread belongs to.
+            let _here = feed.runtime.enter();
+            let msg = job(&feed).unwrap_or_else(|e| Some(Msg::Failed(kind, readable_error(&e.to_string()))));
+            if let Some(msg) = msg {
+                let _ = feed.tx.send(msg);
+            }
+        });
+    }
+
+    pub fn refresh_camp(&self) {
+        self.work(Job::Other, |feed| Ok(Some(Msg::Camp(feed.engine.store.list_campaigns(200)?))));
+    }
+
+    pub fn open(&self, id: String, is_board: bool, seq: u64) {
+        self.work(Job::Open, move |feed| feed.opened(&id, is_board, seq));
+    }
+
+    pub fn notes(&self, id: String) {
+        self.work(Job::Other, move |feed| {
+            let notes = feed
+                .engine
+                .store
+                .list_blackboard(&id)?
+                .into_iter()
+                .map(|n| (n.key, n.author, n.value.as_str().map_or_else(|| n.value.to_string(), String::from)))
+                .collect();
+            Ok(Some(Msg::Notes(notes)))
+        });
+    }
+
+    fn opened(&self, id: &str, is_board: bool, seq: u64) -> crate::error::Result<Option<Msg>> {
+        Ok(Some(Msg::Opened(seq, Box::new(self.read(id, is_board)?))))
+    }
+
+    pub fn read(&self, id: &str, is_board: bool) -> crate::error::Result<Campaign> {
+        /// Far more than any agent does, and a guard against a runaway one.
+        const EVENTS: usize = 40_000;
+        let store = &self.engine.store;
+        if is_board {
+            let detail = store.get_board_detail(id)?;
+            return Ok(Campaign::of_board(self.army.clone(), &detail, &store.list_events(id, EVENTS)?));
+        }
+        let mut missions = Vec::new();
+        for mission in store.campaign_missions(id)? {
+            let tasks = store.list_tasks(&mission.id)?;
+            let events = store.list_events(&mission.id, EVENTS)?;
+            missions.push((mission, tasks, events));
+        }
+        if missions.is_empty() {
+            return Err(crate::error::LegatusError::NotFound("this campaign is no longer there".into()));
+        }
+        Ok(Campaign::of_missions(self.army.clone(), &missions))
+    }
+
+    /// Carry out an order.
+    pub fn send(&self, order: String, standing: Standing, folder: Option<String>, target: Target, seq: u64) {
+        let kind = if matches!(target, Target::New) { Job::Start } else { Job::Send };
+        self.work(kind, move |feed| {
+            let engine = &feed.engine;
+            match target {
+                Target::Board { id, handles } => {
+                    let handles: Vec<&str> = handles.iter().map(String::as_str).collect();
+                    let content = address(&order, &handles);
+                    engine.boards.post_message(
+                        &id,
+                        PostBoardMessageRequest { sender: "human".into(), sender_kind: "human".into(), content },
+                    )?;
+                    Ok(Some(Msg::Sent))
+                }
+                Target::New if standing.formation == Formation::Open => {
+                    let request = standing.board(&feed.army, &order, folder);
+                    feed.opened(&engine.boards.create_board(request)?.board.id, true, seq)
+                }
+                Target::New => {
+                    let request = standing.mission(&feed.army, &order, folder);
+                    feed.opened(&engine.submit_mission(request)?.0.id, false, seq)
+                }
+                Target::FollowUp { mission } => {
+                    let request = standing.mission(&feed.army, &order, folder);
+                    engine.submit_mission(engine.follow_up(&mission, request)?)?;
+                    // The campaign is already on screen, and hears about it like everyone else.
+                    Ok(Some(Msg::Sent))
+                }
+            }
+        });
+    }
+
+    /// Send agents on a march: a plan that somebody wrote down beforehand.
+    pub fn march(&self, file: PathBuf, standing: Standing, folder: Option<String>, seq: u64) {
+        self.work(Job::Start, move |feed| {
+            let request = march_request(&feed.army, &standing, &file, folder)?;
+            feed.opened(&feed.engine.submit_mission(request)?.0.id, false, seq)
+        });
+    }
+
+    pub fn recall(&self, campaign: &Campaign) {
+        let (id, is_board) = (campaign.id.clone(), campaign.is_board);
+        let mission = campaign.mission.clone();
+        self.work(Job::Other, move |feed| {
+            if is_board {
+                feed.engine.boards.interrupt(&id, None);
+            } else {
+                feed.engine.cancel_mission(&mission)?;
+            }
+            Ok(Some(Msg::Notice(Tone::Quiet, "Recalled.".into())))
+        });
+    }
+
+    pub fn recall_agent(&self, board: String, handle: String) {
+        self.work(Job::Other, move |feed| {
+            feed.engine.boards.interrupt(&board, Some(&handle));
+            Ok(Some(Msg::Notice(Tone::Quiet, format!("{handle} was stopped."))))
+        });
+    }
+
+    pub fn board(&self, id: String, change: BoardChange) {
+        self.work(Job::Other, move |feed| {
+            let boards = &feed.engine.boards;
+            let said = match change {
+                BoardChange::Halt => {
+                    boards.pause_board(&id)?;
+                    "Halted. Nobody starts anything new until you say /advance."
+                }
+                BoardChange::Advance => {
+                    boards.resume_board(&id)?;
+                    "Ready again."
+                }
+                BoardChange::Dismiss => {
+                    boards.stop_board(&id)?;
+                    "Dismissed. /advance calls everyone back."
+                }
+            };
+            Ok(Some(Msg::Notice(Tone::Quiet, said.into())))
+        });
+    }
+
+    pub fn enlist(&self, board: String, handle: String, provider: String, role: String) {
+        self.work(Job::Other, move |feed| {
+            feed.engine.boards.enlist_agent(
+                &board,
+                EnlistAgentRequest {
+                    handle,
+                    role,
+                    department: None,
+                    route: provider,
+                    model_override: None,
+                    system_prompt: None,
+                    working_dir: None,
+                    use_worktree: None,
+                    initial_brief: None,
+                },
+            )?;
+            Ok(None)
+        });
+    }
+
+    pub fn remember(&self, key: &'static str, value: String) {
+        self.work(Job::Other, move |feed| {
+            feed.engine.store.set_preference(key, &value)?;
+            Ok(None)
+        });
+    }
+
+    /// Ask each CLI for its version, all at the same time.
+    pub fn ask_versions(&self) {
+        for cohort in self
+            .army
+            .cohorts
+            .iter()
+            .filter(|c| c.ready && !c.is_simulated() && c.kind != crate::config::ProviderKind::CustomCli)
+        {
+            let (Some(binary), id, tx) = (cohort.binary.clone(), cohort.id.clone(), self.tx.clone()) else {
+                continue;
+            };
+            if binary.contains('/') || binary.contains('\\') {
+                continue;
+            }
+            self.runtime.spawn(async move {
+                if let Some(version) = version(&binary).await {
+                    let _ = tx.send(Msg::Version(id, version));
+                }
+            });
+        }
+    }
+
+    pub fn ask_branch(&self, folder: PathBuf) {
+        self.work(Job::Other, move |_| {
+            let branch = branch(&folder);
+            Ok(Some(Msg::Branch(folder, branch)))
+        });
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum BoardChange {
+    Halt,
+    Advance,
+    Dismiss,
+}
+
+/// The request for a march, from a file with a whole request or only a list of tasks.
+pub fn march_request(
+    army: &Army,
+    standing: &Standing,
+    file: &Path,
+    folder: Option<String>,
+) -> crate::error::Result<CreateMissionRequest> {
+    let shown = file.display();
+    let raw = std::fs::read_to_string(file)
+        .map_err(|e| crate::error::LegatusError::Validation(format!("cannot read {shown}: {e}")))?;
+    let name = file.file_stem().map_or("plan".into(), |s| s.to_string_lossy());
+    let unclear = |e| crate::error::LegatusError::Validation(format!("{shown} is not a plan Legatus can read: {e}"));
+    let mut request = if raw.trim_start().starts_with('[') {
+        let tasks: Vec<TaskNodeSpec> = serde_json::from_str(&raw).map_err(unclear)?;
+        let mut request = standing.mission(army, &format!("Carry out the plan in {name}"), None);
+        request.tasks = tasks;
+        request
+    } else {
+        serde_json::from_str::<CreateMissionRequest>(&raw).map_err(unclear)?
+    };
+    request.topology = Topology::Dag;
+    if request.working_dir.is_none() {
+        request.working_dir = folder;
+    }
+    Ok(request)
+}
+
+/// The version a CLI reports about itself, without the words around it.
+pub async fn version(binary: &str) -> Option<String> {
+    let mut command = tokio::process::Command::new(binary);
+    command.arg("--version").stdin(std::process::Stdio::null()).kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(5), command.output()).await.ok()?.ok()?;
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.split_whitespace()
+        .map(|w| w.trim_start_matches('v').trim_matches(|c: char| !c.is_ascii_alphanumeric()))
+        .find(|w| w.starts_with(|c: char| c.is_ascii_digit()) && w.contains('.'))
+        // What follows a plus sign only tells which build it is.
+        .map(|w| w.split('+').next().unwrap_or(w).to_string())
+}
+
+/// The branch checked out in a folder. Reading the file is much faster than asking git.
+pub fn branch(folder: &Path) -> Option<String> {
+    let git = folder.ancestors().map(|d| d.join(".git")).find(|p| p.exists())?;
+    let git = if git.is_file() {
+        let link = std::fs::read_to_string(&git).ok()?;
+        git.parent()?.join(link.strip_prefix("gitdir:")?.trim())
+    } else {
+        git
+    };
+    let head = std::fs::read_to_string(git.join("HEAD")).ok()?;
+    let head = head.trim();
+    Some(head.strip_prefix("ref: refs/heads/").map_or_else(|| head.chars().take(7).collect(), String::from))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plan_is_a_list_of_tasks_or_a_whole_request() {
+        let folder = tempfile::tempdir().unwrap();
+        let read = |plan: &str| {
+            let file = folder.path().join("plan.json");
+            std::fs::write(&file, plan).unwrap();
+            march_request(&Army::default(), &Standing::default(), &file, Some("/work".into()))
+        };
+        let task = r#"{"key": "a", "title": "A", "description": "Do it."}"#;
+        let list = read(&format!(" [{task}]")).unwrap();
+        assert_eq!((list.objective.as_str(), list.tasks.len()), ("Carry out the plan in plan", 1));
+        assert_eq!(list.working_dir.as_deref(), Some("/work"));
+        let whole = read(&format!(r#"{{"objective": "Ship it", "working_dir": "/else", "tasks": [{task}]}}"#)).unwrap();
+        assert_eq!((whole.objective.as_str(), whole.working_dir.as_deref()), ("Ship it", Some("/else")));
+
+        let wrong = |plan: &str| read(plan).unwrap_err().to_string();
+        assert!(wrong(r#"[{"key": "a"}]"#).contains("missing field `title`"));
+        assert!(wrong(r#"{"tasks": []}"#).contains("missing field `objective`"));
+    }
+}

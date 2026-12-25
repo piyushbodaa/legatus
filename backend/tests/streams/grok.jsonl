@@ -1,0 +1,64 @@
+{"type":"system","subtype":"init","session_id":"id-1","model":"grok-4.7"}
+{"type":"thinking","subtype":"delta","text":"Running `ls` in the ","session_id":"id-1","timestamp_ms":1798174797419}
+{"type":"thinking","subtype":"delta","text":"current directory.","session_id":"id-1","timestamp_ms":1798174797419}
+{"type":"thinking","subtype":"completed","session_id":"id-1","timestamp_ms":1798174797419}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"I'll"}]},"session_id":"id-1","timestamp_ms":1798174797419}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" list"}]},"session_id":"id-1","timestamp_ms":1798174797419}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" the"}]},"session_id":"id-1","timestamp_ms":1798174797419}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" current"}]},"session_id":"id-1","timestamp_ms":1798174797419}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" directory"}]},"session_id":"id-1","timestamp_ms":1798174797419}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":","}]},"session_id":"id-1","timestamp_ms":1798174797419}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" then"}]},"session_id":"id-1","timestamp_ms":1798174797419}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" write"}]},"session_id":"id-1","timestamp_ms":1798174797419}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" one"}]},"session_id":"id-1","timestamp_ms":1798174797445}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" sentence"}]},"session_id":"id-1","timestamp_ms":1798174797445}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" about"}]},"session_id":"id-1","timestamp_ms":1798174797446}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" Roman"}]},"session_id":"id-1","timestamp_ms":1798174797446}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" leg"}]},"session_id":"id-1","timestamp_ms":1798174797446}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ions"}]},"session_id":"id-1","timestamp_ms":1798174797446}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"."}]},"session_id":"id-1","timestamp_ms":1798174797446}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"I'll list the current directory, then write one sentence about Roman legions."}]},"session_id":"id-1","timestamp_ms":1798174797660}
+{"type":"tool_call","subtype":"started","call_id":"call-id-2-0","tool_call":{"shellToolCall":{"args":{"command":"ls","description":"List files in the current directory"}},"startedAtMs":"1798174797660"},"session_id":"id-1","timestamp_ms":1798174797660}
+{"type":"tool_call","subtype":"completed","call_id":"call-id-2-0","tool_call":{"shellToolCall":{"args":{"command":"ls","description":"List files in the current directory"},"result":{"success":{"command":"ls","stdout":"hello.txt\n","outputTruncated":false,"outputTotalBytes":"10"},"isBackground":false}},"startedAtMs":"1798174797660","completedAtMs":"1798174797677"},"session_id":"id-1","timestamp_ms":1798174797677}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"A"}]},"session_id":"id-1","timestamp_ms":1798174799584}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" Roman"}]},"session_id":"id-1","timestamp_ms":1798174799584}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" legion"}]},"session_id":"id-1","timestamp_ms":1798174799584}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" was"}]},"session_id":"id-1","timestamp_ms":1798174799584}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" a"}]},"session_id":"id-1","timestamp_ms":1798174799584}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" disciplined"}]},"session_id":"id-1","timestamp_ms":1798174799584}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" heavy"}]},"session_id":"id-1","timestamp_ms":1798174799613}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"-"}]},"session_id":"id-1","timestamp_ms":1798174799644}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"inf"}]},"session_id":"id-1","timestamp_ms":1798174799689}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"antry"}]},"session_id":"id-1","timestamp_ms":1798174799689}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" formation"}]},"session_id":"id-1","timestamp_ms":1798174799729}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" of"}]},"session_id":"id-1","timestamp_ms":1798174799768}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" several"}]},"session_id":"id-1","timestamp_ms":1798174799768}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" thousand"}]},"session_id":"id-1","timestamp_ms":1798174799806}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" citizen"}]},"session_id":"id-1","timestamp_ms":1798174799806}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" soldiers"}]},"session_id":"id-1","timestamp_ms":1798174799847}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":","}]},"session_id":"id-1","timestamp_ms":1798174799848}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" organized"}]},"session_id":"id-1","timestamp_ms":1798174799848}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" into"}]},"session_id":"id-1","timestamp_ms":1798174799848}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" cohorts"}]},"session_id":"id-1","timestamp_ms":1798174799876}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" and"}]},"session_id":"id-1","timestamp_ms":1798174799876}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" centuries"}]},"session_id":"id-1","timestamp_ms":1798174799876}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":","}]},"session_id":"id-1","timestamp_ms":1798174799924}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" trained"}]},"session_id":"id-1","timestamp_ms":1798174799924}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" to"}]},"session_id":"id-1","timestamp_ms":1798174799924}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" march"}]},"session_id":"id-1","timestamp_ms":1798174799962}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":","}]},"session_id":"id-1","timestamp_ms":1798174799962}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" camp"}]},"session_id":"id-1","timestamp_ms":1798174799962}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":","}]},"session_id":"id-1","timestamp_ms":1798174799994}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" and"}]},"session_id":"id-1","timestamp_ms":1798174799994}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" fight"}]},"session_id":"id-1","timestamp_ms":1798174799994}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" as"}]},"session_id":"id-1","timestamp_ms":1798174799994}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" one"}]},"session_id":"id-1","timestamp_ms":1798174800040}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" coordinated"}]},"session_id":"id-1","timestamp_ms":1798174800076}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" body"}]},"session_id":"id-1","timestamp_ms":1798174800076}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" across"}]},"session_id":"id-1","timestamp_ms":1798174800111}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" the"}]},"session_id":"id-1","timestamp_ms":1798174800156}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" Mediterranean"}]},"session_id":"id-1","timestamp_ms":1798174800156}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" world"}]},"session_id":"id-1","timestamp_ms":1798174800193}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"."}]},"session_id":"id-1","timestamp_ms":1798174800228}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"A Roman legion was a disciplined heavy-infantry formation of several thousand citizen soldiers, organized into cohorts and centuries, trained to march, camp, and fight as one coordinated body across the Mediterranean world."}]},"session_id":"id-1"}
+{"type":"result","subtype":"success","duration_ms":5493,"duration_api_ms":5493,"is_error":false,"result":"I'll list the current directory, then write one sentence about Roman legions.A Roman legion was a disciplined heavy-infantry formation of several thousand citizen soldiers, organized into cohorts and centuries, trained to march, camp, and fight as one coordinated body across the Mediterranean world.","session_id":"id-1","usage":{"inputTokens":13923,"outputTokens":171,"cacheReadTokens":26752,"cacheWriteTokens":0,"reasoningTokens":94}}

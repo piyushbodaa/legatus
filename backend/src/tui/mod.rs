@@ -1,323 +1,151 @@
-pub mod graph_widget;
-pub mod state;
-pub mod theme;
-pub mod views;
+//! The interface in the terminal.
+//!
+//! One thread waits for keys, one draws, and everything that takes time happens on the
+//! runtime. The thread that draws sleeps until there is a reason to draw.
 
+mod app;
+mod draw;
+mod editor;
+pub(crate) mod feed;
+mod legion;
+pub(crate) mod model;
+pub(crate) mod motion;
+mod scroll;
+mod terminal;
+#[cfg(test)]
+mod tests;
+mod text;
+pub(crate) mod theme;
+
+pub(crate) use app::is_running;
+pub(crate) use draw::{log_entry, short_path};
+pub(crate) use model::readable_error;
+pub(crate) use motion::{age, amount, duration};
+pub(crate) use text::{fit, markdown, width};
+pub(crate) use theme::cohort as cohort_color;
+
+use crate::army::Army;
 use crate::orchestrator::OrchestratorEngine;
-use anyhow::Result;
-use crossterm::{
-    event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-        KeyModifiers, MouseEventKind,
-    },
-    execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
-};
-use ratatui::{Terminal, backend::CrosstermBackend};
-use state::{ActiveTab, CLI_ROUTE_PRESETS, EnlistForm, GraphScope, Modal, NewBoardForm, TuiApp};
-use std::io;
-use std::time::Duration;
+use app::{Action, App};
+use feed::{Feed, Msg};
+use std::io::IsTerminal;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+use terminal::{Gate, Screen};
 
-/// Launch the Grok-Build-styled Legatus TUI.
-pub async fn run_tui(
-    engine: OrchestratorEngine,
-    initial_board_id: Option<&str>,
-    launch_demo: bool,
-) -> Result<()> {
-    let original_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
-        original_hook(info);
-    }));
-
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
-
-    let mut rx = engine.events.subscribe();
-    let mut app = TuiApp::new(engine, initial_board_id);
-    if launch_demo {
-        app.launch_demo_swarm();
-        app.tab = ActiveTab::Board;
-    }
-
-    let mut tick_interval = tokio::time::interval(Duration::from_millis(80));
-    let mut run_result: Result<()> = Ok(());
-
-    while !app.should_quit {
-        if let Err(e) = terminal.draw(|f| views::draw(f, &app)) {
-            run_result = Err(e.into());
-            break;
-        }
-
-        while let Ok(ev) = rx.try_recv() {
-            app.on_swarm_event(ev);
-        }
-
-        if event::poll(Duration::from_millis(40))? {
-            match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    handle_key_event(&mut app, key);
-                }
-                Event::Mouse(mouse) => match mouse.kind {
-                    MouseEventKind::ScrollUp => {
-                        app.follow_tail = false;
-                        app.board_scroll_offset = app.board_scroll_offset.saturating_sub(3);
-                    }
-                    MouseEventKind::ScrollDown => {
-                        app.board_scroll_offset = app.board_scroll_offset.saturating_add(3);
-                    }
-                    _ => {}
-                },
-                _ => {}
-            }
-        } else {
-            tokio::select! {
-                _ = tick_interval.tick() => {
-                    app.on_tick();
-                }
-                recv = rx.recv() => {
-                    if let Ok(ev) = recv {
-                        app.on_swarm_event(ev);
-                    }
-                }
-            }
-        }
-    }
-
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
-
-    run_result
+/// How to start.
+pub struct Start {
+    /// Where orders are carried out.
+    pub folder: PathBuf,
+    /// A campaign to open at once, and whether it is a board.
+    pub open: Option<(String, bool)>,
+    /// An order to begin with. It waits in the order box.
+    pub order: Option<String>,
+    /// Agents are simulated.
+    pub drill: bool,
 }
 
-/// Grok Build direct-prompt keyboard model:
-/// Prompt is always ready (`❯ Type a message...`); shortcuts use `ctrl+a/g/n/e/d/b/p/q/c`.
-pub fn handle_key_event(app: &mut TuiApp, key: KeyEvent) {
-    if key.modifiers.contains(KeyModifiers::CONTROL)
-        && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('q'))
+/// Show the interface until you leave it. Afterwards nothing is running any more.
+pub async fn run(engine: OrchestratorEngine, start: Start) -> anyhow::Result<()> {
+    if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
+        anyhow::bail!("this needs a terminal. In a script, use `legatus order \"…\"` instead");
+    }
+    let (tx, rx) = mpsc::channel();
+    let statuses: Vec<_> = engine.router.provider_statuses().into_iter().map(|s| s.status).collect();
+    let army = Arc::new(Army::muster(&engine.config, &statuses));
+    let feed = Feed::start(engine.clone(), army, tx.clone(), tokio::runtime::Handle::current());
+    let gate = Gate::default();
+    listen_for_the_end(tx.clone(), gate.clone());
+
+    let done = tokio::task::spawn_blocking(move || {
+        let mut app = App::new(feed, start.folder, start.order, start.drill);
+        if let Some((id, is_board)) = start.open {
+            app.open(id, is_board);
+        }
+        show(app, rx, tx, gate)
+    });
+    let result = done.await;
+    engine.shutdown().await;
+    result?
+}
+
+/// Closing the window, or being told to stop, ends Legatus as quitting does.
+fn listen_for_the_end(tx: Sender<Msg>, gate: Gate) {
+    #[cfg(unix)]
     {
-        app.should_quit = true;
-        return;
-    }
-
-    if !matches!(app.modal, Modal::None) {
-        handle_modal_key(app, key);
-        return;
-    }
-
-    if key.modifiers.contains(KeyModifiers::CONTROL) {
-        match key.code {
-            KeyCode::Char('a') => {
-                app.tab = if app.tab == ActiveTab::Dashboard && app.active_board.is_some() {
-                    ActiveTab::Board
-                } else {
-                    ActiveTab::Dashboard
-                };
-                return;
-            }
-            KeyCode::Char('g') => {
-                if app.tab == ActiveTab::Graph {
-                    app.graph_scope = match app.graph_scope {
-                        GraphScope::ActiveBoard => GraphScope::GlobalGalaxy,
-                        GraphScope::GlobalGalaxy => GraphScope::ActiveBoard,
-                    };
-                } else {
-                    app.tab = ActiveTab::Graph;
+        use tokio::signal::unix::{SignalKind, signal};
+        for kind in [SignalKind::terminate(), SignalKind::hangup(), SignalKind::interrupt()] {
+            let (tx, gate) = (tx.clone(), gate.clone());
+            let Ok(mut signals) = signal(kind) else { continue };
+            tokio::spawn(async move {
+                while signals.recv().await.is_some() {
+                    // While another program has the terminal, Ctrl+C is meant for that one.
+                    if (kind != SignalKind::interrupt() || !gate.suppresses_interrupt()) && tx.send(Msg::HangUp).is_err() {
+                        return;
+                    }
                 }
-                return;
-            }
-            KeyCode::Char('b') => {
-                app.select_next_board();
-                return;
-            }
-            KeyCode::Char('d') => {
-                app.launch_demo_swarm();
-                app.tab = ActiveTab::Board;
-                return;
-            }
-            KeyCode::Char('e') => {
-                app.modal = Modal::Enlist(EnlistForm::default());
-                return;
-            }
-            KeyCode::Char('n') => {
-                app.modal = Modal::NewBoard(NewBoardForm::default());
-                return;
-            }
-            KeyCode::Char('p') => {
-                app.toggle_pause_active_board();
-                return;
-            }
-            KeyCode::Char('x') => {
-                app.stop_active_board();
-                return;
-            }
-            KeyCode::Char('r') => {
-                app.refresh_data();
-                app.set_banner("refreshed");
-                return;
-            }
-            KeyCode::Char('u') => {
-                app.composer_input.clear();
-                return;
-            }
-            _ => {}
+            });
         }
     }
-
-    if key.modifiers.contains(KeyModifiers::ALT) {
-        match key.code {
-            KeyCode::Char('1') => {
-                app.tab = ActiveTab::Welcome;
-                return;
-            }
-            KeyCode::Char('2') => {
-                app.tab = ActiveTab::Dashboard;
-                return;
-            }
-            KeyCode::Char('3') => {
-                app.tab = ActiveTab::Board;
-                return;
-            }
-            KeyCode::Char('4') => {
-                app.tab = ActiveTab::Graph;
-                return;
-            }
-            _ => {}
-        }
-    }
-
-    match key.code {
-        KeyCode::F(1) => app.tab = ActiveTab::Dashboard,
-        KeyCode::F(2) => app.tab = ActiveTab::Board,
-        KeyCode::F(3) => app.tab = ActiveTab::Graph,
-        KeyCode::BackTab => app.tab = app.tab.next(),
-
-        KeyCode::Up => app.select_prev_item(),
-        KeyCode::Down => app.select_next_item(),
-        KeyCode::PageUp => {
-            app.follow_tail = false;
-            app.board_scroll_offset = app.board_scroll_offset.saturating_sub(8);
-        }
-        KeyCode::PageDown => {
-            app.board_scroll_offset = app.board_scroll_offset.saturating_add(8);
-        }
-        KeyCode::End => app.follow_tail = true,
-
-        KeyCode::Esc => {
-            if !app.composer_input.is_empty() {
-                app.composer_input.clear();
-            } else if app.tab != ActiveTab::Welcome {
-                app.tab = ActiveTab::Dashboard;
-            }
-        }
-        KeyCode::Tab => app.autocomplete(),
-        KeyCode::Enter => app.submit_composer(),
-        KeyCode::Backspace => {
-            app.composer_input.pop();
-            app.autocomplete_idx = 0;
-        }
-        KeyCode::Char(c) => {
-            app.composer_input.push(c);
-            app.autocomplete_idx = 0;
-        }
-        _ => {}
-    }
+    #[cfg(not(unix))]
+    let _ = (tx, gate);
 }
 
-fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
-    match &mut app.modal {
-        Modal::None => {}
-        Modal::Help => {
-            if matches!(
-                key.code,
-                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter | KeyCode::Char('?')
-            ) {
-                app.modal = Modal::None;
+/// The least time between two frames when a lot is happening at once.
+const REST: Duration = Duration::from_millis(16);
+
+fn show(mut app: App, rx: Receiver<Msg>, tx: Sender<Msg>, gate: Gate) -> anyhow::Result<()> {
+    struct CloseGate(Gate);
+    impl Drop for CloseGate {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let _close = CloseGate(gate.clone());
+    let mut screen = Screen::open()?;
+    terminal::listen(tx, gate.clone());
+    loop {
+        app.tick(Instant::now());
+        screen.draw(&mut app)?;
+        let drawn = Instant::now();
+
+        let first = match app.next_frame() {
+            Some(wait) => match rx.recv_timeout(wait) {
+                Ok(msg) => msg,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            },
+            None => match rx.recv() {
+                Ok(msg) => msg,
+                Err(_) => return Ok(()),
+            },
+        };
+        // Keys are answered at once. News from agents can share a frame.
+        let mut hurry = matches!(first, Msg::Input(_));
+        app.handle(first);
+        while drawn.elapsed() < REST * 3 {
+            let wait = if hurry { Duration::ZERO } else { REST.saturating_sub(drawn.elapsed()) };
+            let Ok(msg) = rx.recv_timeout(wait) else { break };
+            hurry |= matches!(msg, Msg::Input(_));
+            app.handle(msg);
+        }
+
+        for action in std::mem::take(&mut app.actions) {
+            match action {
+                Action::Quit => return Ok(()),
+                Action::Copy(text) => screen.copy(&text)?,
+                Action::Notify(text) => screen.notify(&text)?,
+                Action::Suspend => {
+                    screen.lend(&gate, terminal::suspend)?;
+                    app.returned(None);
+                }
+                Action::TakeOver { name, program, args, folder } => {
+                    let failed = screen.lend(&gate, || terminal::hand_over(&program, &args, folder.as_deref()))?;
+                    app.returned(Some((name, failed)));
+                }
             }
         }
-        Modal::Enlist(form) => match key.code {
-            KeyCode::Esc => app.modal = Modal::None,
-            KeyCode::Tab | KeyCode::Down => form.field = (form.field + 1) % 4,
-            KeyCode::BackTab | KeyCode::Up => form.field = (form.field + 3) % 4,
-            KeyCode::Right if form.field == 2 => {
-                form.route_idx = (form.route_idx + 1) % CLI_ROUTE_PRESETS.len();
-            }
-            KeyCode::Left if form.field == 2 => {
-                form.route_idx =
-                    (form.route_idx + CLI_ROUTE_PRESETS.len() - 1) % CLI_ROUTE_PRESETS.len();
-            }
-            KeyCode::Enter => app.submit_enlist_modal(),
-            KeyCode::Backspace => match form.field {
-                0 => {
-                    form.handle.pop();
-                }
-                1 => {
-                    form.role.pop();
-                }
-                3 => {
-                    form.brief.pop();
-                }
-                _ => {}
-            },
-            KeyCode::Char(c) => match form.field {
-                0 => form.handle.push(c),
-                1 => form.role.push(c),
-                2 if c == ' ' => {
-                    form.route_idx = (form.route_idx + 1) % CLI_ROUTE_PRESETS.len();
-                }
-                3 => form.brief.push(c),
-                _ => {}
-            },
-            _ => {}
-        },
-        Modal::NewBoard(form) => match key.code {
-            KeyCode::Esc => app.modal = Modal::None,
-            KeyCode::Tab | KeyCode::Down => form.field = (form.field + 1) % 5,
-            KeyCode::BackTab | KeyCode::Up => form.field = (form.field + 4) % 5,
-            KeyCode::Right if form.field == 3 => {
-                form.preset_idx = (form.preset_idx + 1) % NewBoardForm::PRESETS.len();
-            }
-            KeyCode::Left if form.field == 3 => {
-                form.preset_idx = (form.preset_idx + NewBoardForm::PRESETS.len() - 1)
-                    % NewBoardForm::PRESETS.len();
-            }
-            KeyCode::Enter => app.submit_new_board_modal(),
-            KeyCode::Backspace => match form.field {
-                0 => {
-                    form.name.pop();
-                }
-                1 => {
-                    form.department.pop();
-                }
-                2 => {
-                    form.goal.pop();
-                }
-                4 => {
-                    form.initial_msg.pop();
-                }
-                _ => {}
-            },
-            KeyCode::Char(c) => match form.field {
-                0 => form.name.push(c),
-                1 => form.department.push(c),
-                2 => form.goal.push(c),
-                3 if c == ' ' => {
-                    form.preset_idx = (form.preset_idx + 1) % NewBoardForm::PRESETS.len();
-                }
-                4 => form.initial_msg.push(c),
-                _ => {}
-            },
-            _ => {}
-        },
     }
 }

@@ -11,7 +11,7 @@ use crate::error::{LegatusError, Result};
 use crate::events::EventBus;
 use crate::models::{
     CreateMissionRequest, Mission, MissionDetail, MissionStatus, SwarmEvent, SwarmEventKind,
-    TaskNode, TaskStatus, Topology, UsageStats,
+    TaskNode, Topology, UsageStats,
 };
 use crate::providers::ProviderRegistry;
 use crate::router::{BudgetGuard, ModelRouter};
@@ -21,7 +21,9 @@ use dag::DagRunContext;
 use parking_lot::Mutex;
 use serde_json::json;
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
@@ -152,6 +154,7 @@ impl OrchestratorEngine {
                 ),
             )
             .with_data(json!({
+                "campaign": crate::store::campaign_of(&mission),
                 "topology": mission.topology,
                 "commander_route": mission.commander_route,
                 "worker_route": mission.worker_route,
@@ -169,6 +172,41 @@ impl OrchestratorEngine {
         let req_clone = req;
 
         let handle = tokio::spawn(async move {
+            struct MissionGuard {
+                engine: OrchestratorEngine,
+                mission_id: String,
+                settled: bool,
+            }
+            impl Drop for MissionGuard {
+                fn drop(&mut self) {
+                    if !self.settled {
+                        self.engine.active_tokens.lock().remove(&self.mission_id);
+                        if std::thread::panicking() {
+                            let err_msg = "mission panicked unexpectedly";
+                            let _ = self.engine.store.update_mission_status(
+                                &self.mission_id,
+                                MissionStatus::Failed,
+                                None,
+                                Some(err_msg),
+                            );
+                            self.engine.events.emit(
+                                SwarmEvent::new(
+                                    &self.mission_id,
+                                    SwarmEventKind::MissionFailed,
+                                    format!("Mission failed: {err_msg}"),
+                                )
+                                .with_data(json!({ "error": err_msg })),
+                            );
+                        }
+                    }
+                }
+            }
+            let mut guard = MissionGuard {
+                engine: engine.clone(),
+                mission_id: mission_clone.id.clone(),
+                settled: false,
+            };
+
             let ctx = DagRunContext {
                 store: engine.store.clone(),
                 events: engine.events.clone(),
@@ -183,22 +221,34 @@ impl OrchestratorEngine {
                 cancel: cancel.clone(),
             };
 
-            let outcome = match mission_clone.topology {
-                Topology::Legion => {
-                    legion::run_legion(&mission_clone, explicit_worker_route, ctx).await
+            let work = async {
+                match mission_clone.topology {
+                    Topology::Legion => {
+                        legion::run_legion(&mission_clone, explicit_worker_route, ctx).await
+                    }
+                    Topology::Swarm => {
+                        let size = req_clone.swarm_size.unwrap_or(4);
+                        swarm::run_swarm(&mission_clone, &req_clone.agents, size, ctx).await
+                    }
+                    Topology::Council => {
+                        let rounds = req_clone.council_rounds.unwrap_or(2);
+                        council::run_council(&mission_clone, &req_clone.agents, rounds, ctx).await
+                    }
+                    Topology::Dag => run_explicit_dag(&mission_clone, req_clone.tasks, ctx).await,
                 }
-                Topology::Swarm => {
-                    let size = req_clone.swarm_size.unwrap_or(4);
-                    swarm::run_swarm(&mission_clone, &req_clone.agents, size, ctx).await
-                }
-                Topology::Council => {
-                    let rounds = req_clone.council_rounds.unwrap_or(2);
-                    council::run_council(&mission_clone, &req_clone.agents, rounds, ctx).await
-                }
-                Topology::Dag => run_explicit_dag(&mission_clone, req_clone.tasks, ctx).await,
+            };
+            let outcome = tokio::select! {
+                outcome = work => outcome,
+                never = watch_for_recall(&engine.store, &mission_clone.id, &cancel) => match never {},
             };
 
             engine.active_tokens.lock().remove(&mission_clone.id);
+            guard.settled = true;
+            // Recalled at the last moment is recalled all the same.
+            let outcome = match outcome {
+                Ok(_) if cancel.is_cancelled() => Err(LegatusError::Cancelled("recalled".into())),
+                other => other,
+            };
 
             match outcome {
                 Ok(final_output) => {
@@ -287,6 +337,50 @@ impl OrchestratorEngine {
         self.store.get_mission(mission_id)
     }
 
+    /// Stop everything that is running, and wait until it has stopped. Agents run in
+    /// sessions of their own, so closing the terminal would not reach them.
+    pub async fn shutdown(&self) {
+        for (id, token) in self.active_tokens.lock().iter() {
+            // Said first, because what has ended keeps its reason.
+            let _ = self.store.update_mission_status(id, MissionStatus::Cancelled, None, Some(crate::store::CLOSED));
+            token.cancel();
+        }
+        self.boards.interrupt_all();
+        let start = Instant::now();
+        let limit = Duration::from_secs(4);
+        while self.running_missions() + self.boards.working_agents() > 0 && start.elapsed() < limit {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        crate::providers::cli::all_stopped(limit.saturating_sub(start.elapsed())).await;
+    }
+
+    /// Missions running at this moment.
+    pub fn running_missions(&self) -> usize {
+        self.active_tokens.lock().len()
+    }
+
+    /// Prepare a new order that carries on from an earlier one: it belongs to the same
+    /// campaign, and every agent can read what was asked and reported before.
+    pub fn follow_up(&self, earlier_id: &str, mut req: CreateMissionRequest) -> Result<CreateMissionRequest> {
+        let earlier = self.store.get_mission(earlier_id)?;
+        let campaign = earlier
+            .config_json
+            .pointer("/metadata/campaign")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&earlier.id)
+            .to_string();
+        req.metadata.insert("campaign".into(), json!(campaign));
+        req.initial_blackboard.insert("earlier_order".into(), json!(earlier.objective));
+        if let Some(report) = earlier.final_output.or(earlier.error) {
+            req.initial_blackboard
+                .insert("earlier_report".into(), json!(crate::providers::tool::clip(&report, 6_000)));
+        }
+        if req.working_dir.is_none() {
+            req.working_dir = earlier.working_dir;
+        }
+        Ok(req)
+    }
+
     /// Clone a historical mission's original request configuration and launch a fresh replay.
     pub fn replay_mission(&self, mission_id: &str) -> Result<(Mission, JoinHandle<()>)> {
         let past = self.store.get_mission(mission_id)?;
@@ -297,6 +391,21 @@ impl OrchestratorEngine {
     }
 }
 
+/// Ends the work on a mission that was recalled from another process, such as `legatus
+/// recall` in a second terminal. This only gives the sign. The work itself then winds up.
+async fn watch_for_recall(store: &Store, mission_id: &str, cancel: &CancellationToken) -> Infallible {
+    while !cancel.is_cancelled() {
+        tokio::time::sleep(LOOK_AROUND).await;
+        if store.is_recalled(mission_id).unwrap_or(false) {
+            cancel.cancel();
+        }
+    }
+    std::future::pending().await
+}
+
+/// How often running work looks whether it was stopped by another process.
+pub const LOOK_AROUND: Duration = Duration::from_millis(700);
+
 async fn run_explicit_dag(
     mission: &Mission,
     specs: Vec<crate::models::TaskNodeSpec>,
@@ -304,29 +413,35 @@ async fn run_explicit_dag(
 ) -> Result<String> {
     ctx.store
         .update_mission_status(&mission.id, MissionStatus::Running, None, None)?;
-    let nodes: Vec<TaskNode> = specs
-        .into_iter()
-        .map(|s| TaskNode::from_spec(&mission.id, s))
-        .collect();
+    ctx.events.emit(
+        SwarmEvent::new(
+            &mission.id,
+            SwarmEventKind::PlanCreated,
+            format!("Carrying out a plan of {} tasks", specs.len()),
+        )
+        .with_data(json!({
+            "task_count": specs.len(),
+            "tasks": specs.iter().map(|t| json!({
+                "key": t.key,
+                "title": t.title,
+                "description": t.description,
+                "depends_on": t.depends_on,
+            })).collect::<Vec<_>>(),
+        })),
+    );
+    let nodes: Vec<TaskNode> = specs.into_iter().map(|s| dag::node(mission, s)).collect();
     let completed = dag::execute_dag(mission, nodes, ctx.clone()).await?;
-
-    let any_completed = completed.iter().any(|t| t.status == TaskStatus::Completed);
-    if !any_completed {
-        return Err(LegatusError::Internal(
-            "all tasks in explicit DAG failed".to_string(),
-        ));
-    }
-
     legion::synthesize_mission(mission, &completed, &ctx).await
 }
 
-fn derive_title(objective: &str) -> String {
+/// The first line of an order, short enough for a list.
+pub fn derive_title(objective: &str) -> String {
     let first_line = objective.lines().next().unwrap_or(objective).trim();
     if first_line.chars().count() <= 72 {
         first_line.to_string()
     } else {
         let mut s: String = first_line.chars().take(69).collect();
-        s.push_str("...");
+        s.push('…');
         s
     }
 }

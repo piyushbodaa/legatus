@@ -7,7 +7,7 @@ use crate::models::{
     SwarmGraph, UsageStats,
 };
 use crate::orchestrator::dag::make_stream_sink;
-use crate::providers::BackendRequest;
+use crate::providers::{BackendRequest, StreamSignal, StreamSink};
 use crate::router::{BudgetGuard, ModelRouter};
 use crate::store::Store;
 use chrono::Utc;
@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::warn;
 use uuid::Uuid;
 
 struct AgentSlot {
@@ -71,7 +71,7 @@ impl BoardEngine {
         let mut map = self.runtimes.lock();
         let entry = map.entry(board.id.clone()).or_insert_with(|| BoardRuntime {
             semaphore: Arc::new(Semaphore::new(board.max_concurrency.max(1))),
-            budget: BudgetGuard::new(board.max_budget_usd),
+            budget: BudgetGuard::with_spent(board.max_budget_usd, board.usage.cost_usd),
             board_cancel: CancellationToken::new(),
         });
         (
@@ -171,8 +171,46 @@ impl BoardEngine {
     }
 
     pub fn enlist_agent(&self, board_id: &str, req: EnlistAgentRequest) -> Result<BoardAgent> {
+        self.enlist_agent_internal(board_id, req, 0, false)
+    }
+
+    fn enlist_agent_internal(
+        &self,
+        board_id: &str,
+        req: EnlistAgentRequest,
+        brief_hop_depth: u32,
+        dynamic: bool,
+    ) -> Result<BoardAgent> {
+        const MAX_DYNAMIC_BOARD_AGENTS: usize = 32;
         let board = self.store.get_board(board_id)?;
         let handle = normalize_handle(&req.handle)?;
+        let existing = self.store.list_board_agents(board_id)?;
+        if existing.iter().any(|a| a.handle == handle) {
+            return Err(LegatusError::Validation(format!(
+                "agent '@{handle}' is already enlisted on board '{}'",
+                board.name
+            )));
+        }
+        if dynamic {
+            if existing.len() >= MAX_DYNAMIC_BOARD_AGENTS {
+                return Err(LegatusError::Validation(format!(
+                    "board '{}' reached maximum agent limit ({MAX_DYNAMIC_BOARD_AGENTS})",
+                    board.name
+                )));
+            }
+            if brief_hop_depth > board.max_hops {
+                return Err(LegatusError::Validation(format!(
+                    "dynamic enlist exceeded max_hops ({})",
+                    board.max_hops
+                )));
+            }
+        }
+        let inherit_worktree = existing.iter().any(|a| a.use_worktree == Some(true));
+        let use_worktree = if dynamic && inherit_worktree {
+            Some(true)
+        } else {
+            req.use_worktree
+        };
         let now = Utc::now();
 
         let agent = BoardAgent {
@@ -196,7 +234,7 @@ impl BoardEngine {
             model_override: req.model_override,
             system_prompt: req.system_prompt,
             working_dir: req.working_dir.or_else(|| board.working_dir.clone()),
-            use_worktree: req.use_worktree,
+            use_worktree,
             state: BoardAgentState::Waiting,
             session_id: None,
             last_provider: None,
@@ -231,16 +269,20 @@ impl BoardEngine {
         );
 
         if let Some(brief) = req.initial_brief
-            && !brief.trim().is_empty() {
-                let _ = self.post_message(
-                    &board.id,
-                    PostBoardMessageRequest {
-                        sender: "coordinator".to_string(),
-                        sender_kind: "system".to_string(),
-                        content: format!("@{handle} {brief}"),
-                    },
-                );
-            }
+            && !brief.trim().is_empty()
+        {
+            let _ = self.post_message_internal(
+                &board.id,
+                "coordinator".to_string(),
+                "system".to_string(),
+                format!("@{handle} {brief}"),
+                brief_hop_depth,
+                None,
+                None,
+                0,
+                UsageStats::default(),
+            );
+        }
 
         Ok(agent)
     }
@@ -328,7 +370,7 @@ impl BoardEngine {
 
         // Trigger reactive wakeups if the board is active and within safety limits.
         if board.status == BoardStatus::Active
-            && saved.seq <= board.max_messages
+            && saved.seq < board.max_messages
             && hop_depth < board.max_hops
             && !mentions.is_empty()
         {
@@ -396,9 +438,42 @@ impl BoardEngine {
         let (sem, budget, board_cancel) = self.ensure_board_runtime(board);
 
         tokio::spawn(async move {
+            // Ensures a panic inside the worker never leaves `slot.running = true` forever.
+            struct SlotGuard {
+                engine: BoardEngine,
+                board_id: String,
+                handle: String,
+                armed: bool,
+            }
+            impl Drop for SlotGuard {
+                fn drop(&mut self) {
+                    if self.armed {
+                        self.engine.finish_slot(&self.board_id, &self.handle, true);
+                    }
+                }
+            }
+
+            let mut guard = SlotGuard {
+                engine: engine.clone(),
+                board_id: board_id.clone(),
+                handle: handle.clone(),
+                armed: true,
+            };
+
             let mut current_hop = next_hop;
+            let mut agent_cancel = agent_cancel;
             loop {
-                if board_cancel.is_cancelled() || agent_cancel.is_cancelled() {
+                if board_cancel.is_cancelled() {
+                    break;
+                }
+                if agent_cancel.is_cancelled() {
+                    if let Ok(a) = engine.store.get_board_agent(&board_id, &handle)
+                        && !matches!(a.state, BoardAgentState::Paused | BoardAgentState::Stopped)
+                        && let Some(next) = engine.rest(&board_id, &handle)
+                    {
+                        (current_hop, agent_cancel) = next;
+                        continue;
+                    }
                     break;
                 }
 
@@ -417,21 +492,41 @@ impl BoardEngine {
                     break;
                 }
 
-                // Fetch unread messages since this agent's last watermark.
-                let unread_all = engine
-                    .store
-                    .list_board_messages(&board_id, agent.last_seen_seq, 200)
-                    .unwrap_or_default();
-                let max_seq = unread_all
-                    .last()
-                    .map(|m| m.seq)
-                    .unwrap_or(agent.last_seen_seq);
-                let unread: Vec<BoardMessage> = unread_all
-                    .into_iter()
-                    .filter(|m| m.sender != handle)
-                    .collect();
+                // Fetch unread messages since this agent's last watermark, advancing past
+                // self-messages in batches so >200 messages never stall the agent.
+                let mut seen = agent.last_seen_seq;
+                let mut unread = Vec::new();
+                loop {
+                    let batch = engine
+                        .store
+                        .list_board_messages(&board_id, seen, 200)
+                        .unwrap_or_default();
+                    let full = batch.len() == 200;
+                    if let Some(last) = batch.last() {
+                        seen = last.seq;
+                    }
+                    for m in batch {
+                        if m.sender != handle {
+                            unread.push(m);
+                        }
+                    }
+                    if !full || unread.len() >= 200 {
+                        break;
+                    }
+                }
+                let max_seq = seen;
                 if unread.is_empty() {
-                    break;
+                    if max_seq > agent.last_seen_seq {
+                        let _ = engine.store.advance_board_agent_seq(&board_id, &handle, max_seq);
+                    }
+                    match engine.rest(&board_id, &handle) {
+                        Some(next) => (current_hop, agent_cancel) = next,
+                        None => {
+                            guard.armed = false;
+                            return;
+                        }
+                    }
+                    continue;
                 }
 
                 // Acquire board concurrency slot.
@@ -439,10 +534,12 @@ impl BoardEngine {
                 let bc = board_cancel.clone();
                 let ac = agent_cancel.clone();
                 let tc = turn_cancel.clone();
+                let elsewhere = engine.clone().dismissed_elsewhere(board_id.clone(), handle.clone());
                 let cancel_bridge = tokio::spawn(async move {
                     tokio::select! {
                         _ = bc.cancelled() => tc.cancel(),
                         _ = ac.cancelled() => tc.cancel(),
+                        _ = elsewhere => tc.cancel(),
                         _ = tc.cancelled() => {}
                     }
                 });
@@ -450,6 +547,14 @@ impl BoardEngine {
                 let permit = tokio::select! {
                     _ = turn_cancel.cancelled() => {
                         cancel_bridge.abort();
+                        if !board_cancel.is_cancelled()
+                            && let Ok(a) = engine.store.get_board_agent(&board_id, &handle)
+                            && !matches!(a.state, BoardAgentState::Paused | BoardAgentState::Stopped)
+                            && let Some(next) = engine.rest(&board_id, &handle)
+                        {
+                            (current_hop, agent_cancel) = next;
+                            continue;
+                        }
                         break;
                     }
                     p = sem.clone().acquire_owned() => match p {
@@ -488,13 +593,27 @@ impl BoardEngine {
                     .list_board_agents(&board_id)
                     .unwrap_or_default();
                 let (sys_prompt, user_prompt) = build_board_turn_prompts(&b, &agent, &roster, &unread);
+                let fresh_prompt = agent
+                    .session_id
+                    .is_some()
+                    .then(|| engine.prompt_with_history(&board_id, &agent, &user_prompt));
 
-                let sink = make_stream_sink(
+                // Remember the session as soon as it exists, so a turn that is broken off
+                // can still be carried on later.
+                let session: Arc<Mutex<Option<(String, String)>>> = Arc::default();
+                let seen = session.clone();
+                let events = make_stream_sink(
                     engine.events.clone(),
                     board_id.clone(),
-                    agent.id.clone(),
+                    Some(agent.id.clone()),
                     handle.clone(),
                 );
+                let sink: StreamSink = Arc::new(move |signal| {
+                    if let StreamSignal::SessionStarted { id, provider } = &signal {
+                        *seen.lock() = Some((provider.clone(), id.clone()));
+                    }
+                    events(signal);
+                });
 
                 let req = BackendRequest {
                     agent_name: handle.clone(),
@@ -505,6 +624,8 @@ impl BoardEngine {
                     working_dir: agent.working_dir.clone().or_else(|| b.working_dir.clone()),
                     use_worktree: agent.use_worktree,
                     resume_session_id: agent.session_id.clone(),
+                    resume_provider: agent.last_provider.clone(),
+                    fresh_prompt,
                     json_schema: None,
                     max_tokens: None,
                     temperature: None,
@@ -543,9 +664,16 @@ impl BoardEngine {
                         );
 
                         // Process any dynamic `[[ENLIST ...]]` directives emitted by the agent.
-                        for enlist_req in extract_enlist_directives(&resp.content) {
-                            if let Err(e) = engine.enlist_agent(&board_id, enlist_req) {
-                                warn!("dynamic board enlist ignored: {e}");
+                        if current_hop < b.max_hops {
+                            for enlist_req in extract_enlist_directives(&resp.content) {
+                                if let Err(e) = engine.enlist_agent_internal(
+                                    &board_id,
+                                    enlist_req,
+                                    current_hop + 1,
+                                    true,
+                                ) {
+                                    warn!("dynamic board enlist ignored: {e}");
+                                }
                             }
                         }
 
@@ -566,8 +694,14 @@ impl BoardEngine {
                             }
                     }
                     Err(LegatusError::Cancelled(_)) => {
-                        info!("board agent @{handle} turn cancelled");
-                        break;
+                        // It was told to stop, so these messages are not work left to do.
+                        let session = session.lock().take();
+                        let _ = engine.store.end_board_agent_turn_early(
+                            &board_id,
+                            &handle,
+                            max_seq,
+                            session.as_ref().map(|(provider, id)| (provider.as_str(), id.as_str())),
+                        );
                     }
                     Err(err) => {
                         warn!("board agent @{handle} failed: {err}");
@@ -575,7 +709,7 @@ impl BoardEngine {
                             &board_id,
                             "system".to_string(),
                             "system".to_string(),
-                            format!("@{handle} encountered an execution error: {err}"),
+                            format!("{handle} could not finish: {err}"),
                             b.max_hops, // do not cascade error notices
                             None,
                             None,
@@ -586,59 +720,98 @@ impl BoardEngine {
                 }
 
                 // Check if new mentions arrived while we were working.
-                let next_pending = {
-                    let mut slots = engine.slots.lock();
-                    if let Some(slot) = slots.get_mut(&(board_id.clone(), handle.clone())) {
-                        if let Some(hop) = slot.pending_hop.take() {
-                            Some(hop)
-                        } else {
-                            slot.running = false;
-                            None
-                        }
-                    } else {
-                        None
+                match engine.rest(&board_id, &handle) {
+                    Some(next) => (current_hop, agent_cancel) = next,
+                    None => {
+                        guard.armed = false;
+                        return;
                     }
-                };
-
-                if let Some(hop) = next_pending {
-                    current_hop = hop;
-                    continue;
-                } else {
-                    break;
                 }
             }
 
-            // Ensure slot marked idle and persisted state returns to Waiting (unless Stopped/Paused).
-            {
-                let mut slots = engine.slots.lock();
-                if let Some(slot) = slots.get_mut(&(board_id.clone(), handle.clone())) {
-                    slot.running = false;
-                    slot.pending_hop = None;
-                }
-            }
-
-            if let Ok(a) = engine.store.get_board_agent(&board_id, &handle)
-                && a.state == BoardAgentState::Working {
-                    let _ = engine.store.update_board_agent_state(
-                        &board_id,
-                        &handle,
-                        BoardAgentState::Waiting,
-                    );
-                    engine.events.emit(
-                        SwarmEvent::new(
-                            &board_id,
-                            SwarmEventKind::BoardAgentStateChanged,
-                            format!("@{handle} finished turn and returned to waiting"),
-                        )
-                        .with_agent(&handle)
-                        .with_data(json!({
-                            "board_id": board_id,
-                            "handle": handle,
-                            "state": "waiting",
-                        })),
-                    );
-                }
+            // Whoever cannot go on has nothing left to wait for either.
+            guard.armed = false;
+            engine.finish_slot(&board_id, &handle, true);
         });
+    }
+
+    /// Let an agent sleep again, unless it was mentioned in the meantime: then this returns
+    /// how it goes on. All of it happens under one lock, so a new wake-up either finds the
+    /// agent asleep or is seen here. It never falls in between.
+    fn rest(&self, board_id: &str, handle: &str) -> Option<(u32, CancellationToken)> {
+        self.finish_slot(board_id, handle, false)
+    }
+
+    /// Atomically transition the agent slot: either hand off a queued `pending_hop` (unless
+    /// `drop_pending` is true) or mark `running = false`, then update SQLite state outside
+    /// the `slots` lock.
+    fn finish_slot(
+        &self,
+        board_id: &str,
+        handle: &str,
+        drop_pending: bool,
+    ) -> Option<(u32, CancellationToken)> {
+        {
+            let mut slots = self.slots.lock();
+            if let Some(slot) = slots.get_mut(&(board_id.to_string(), handle.to_string())) {
+                if drop_pending {
+                    slot.pending_hop = None;
+                } else if let Some(hop) = slot.pending_hop.take() {
+                    if slot.cancel.is_cancelled() {
+                        slot.cancel = CancellationToken::new();
+                    }
+                    return Some((hop, slot.cancel.clone()));
+                }
+                slot.running = false;
+            }
+        }
+        let state = match self.store.get_board_agent(board_id, handle).map(|a| a.state) {
+            Ok(BoardAgentState::Working) => BoardAgentState::Waiting,
+            // Sent away while it was working. Whoever is watching has not heard of it yet.
+            Ok(BoardAgentState::Stopped) => BoardAgentState::Stopped,
+            _ => return None,
+        };
+        if let Err(e) = self.set_agent_state(board_id, handle, state) {
+            warn!("could not record that @{handle} is done: {e}");
+        }
+        None
+    }
+
+    /// Resolves when an agent is sent away by another process, such as `legatus board stop`
+    /// in a second terminal.
+    async fn dismissed_elsewhere(self, board_id: String, handle: String) {
+        loop {
+            tokio::time::sleep(crate::orchestrator::LOOK_AROUND).await;
+            if self.store.is_dismissed(&board_id, &handle).unwrap_or(false) {
+                self.events.emit(SwarmEvent::new(
+                    &board_id,
+                    SwarmEventKind::BoardStatusChanged,
+                    format!("@{handle} was sent away from another terminal"),
+                ));
+                return;
+            }
+        }
+    }
+
+    /// An agent that has to start a new session has forgotten the board, so remind it.
+    fn prompt_with_history(&self, board_id: &str, agent: &BoardAgent, prompt: &str) -> String {
+        const KEEP: u64 = 24;
+        let from = agent.last_seen_seq.saturating_sub(KEEP);
+        let earlier = self
+            .store
+            .list_board_messages(board_id, from, KEEP as usize)
+            .unwrap_or_default();
+        let mut text = String::from("## Earlier On This Board\n\n");
+        for m in earlier.iter().filter(|m| m.seq <= agent.last_seen_seq) {
+            text.push_str(&format!(
+                "[#{} | @{}]\n{}\n\n",
+                m.seq,
+                m.sender,
+                truncate_str(&m.content, 1_500)
+            ));
+        }
+        text.push_str(prompt);
+        text
     }
 
     pub fn pause_board(&self, board_id: &str) -> Result<SwarmBoard> {
@@ -652,9 +825,18 @@ impl BoardEngine {
         self.store.get_board(board_id)
     }
 
+    /// Open a paused or stopped board again. Agents that were sent away with the whole
+    /// board come back; one that was stopped on its own stays stopped.
     pub fn resume_board(&self, board_id: &str) -> Result<SwarmBoard> {
-        let _ = self.store.get_board(board_id)?;
+        let was = self.store.get_board(board_id)?.status;
         self.store.update_board_status(board_id, BoardStatus::Active)?;
+        if was == BoardStatus::Stopped {
+            for agent in self.store.list_board_agents(board_id)? {
+                if agent.state == BoardAgentState::Stopped {
+                    self.set_agent_state(board_id, &agent.handle, BoardAgentState::Waiting)?;
+                }
+            }
+        }
         let board = self.store.get_board(board_id)?;
         self.ensure_board_runtime(&board);
         self.events.emit(SwarmEvent::new(
@@ -670,6 +852,16 @@ impl BoardEngine {
         if let Some(rt) = self.runtimes.lock().remove(board_id) {
             rt.board_cancel.cancel();
         }
+        {
+            let mut slots = self.slots.lock();
+            for ((bid, _), slot) in slots.iter_mut() {
+                if bid == board_id {
+                    slot.pending_hop = None;
+                    slot.cancel.cancel();
+                }
+            }
+            slots.retain(|(bid, _), slot| bid != board_id || slot.running);
+        }
         self.store.update_board_status(board_id, BoardStatus::Stopped)?;
         for agent in self.store.list_board_agents(board_id)? {
             let _ = self.store.update_board_agent_state(
@@ -684,6 +876,48 @@ impl BoardEngine {
             "Board stopped and all running CLI agents terminated",
         ));
         self.store.get_board(board_id)
+    }
+
+    fn set_agent_state(&self, board_id: &str, handle: &str, state: BoardAgentState) -> Result<()> {
+        self.store.update_board_agent_state(board_id, handle, state)?;
+        self.events.emit(
+            SwarmEvent::new(
+                board_id,
+                SwarmEventKind::BoardAgentStateChanged,
+                format!("@{handle} is {}", state.as_str()),
+            )
+            .with_agent(handle)
+            .with_data(json!({ "board_id": board_id, "handle": handle, "state": state.as_str() })),
+        );
+        Ok(())
+    }
+
+    /// Break off what is being worked on right now. The agents stay on the board and wake
+    /// again when they are next mentioned. `handle` limits it to one agent.
+    pub fn interrupt(&self, board_id: &str, handle: Option<&str>) -> usize {
+        let mut slots = self.slots.lock();
+        let mut stopped = 0;
+        for ((board, agent), slot) in slots.iter_mut() {
+            if board == board_id && slot.running && handle.is_none_or(|h| h == agent) {
+                slot.pending_hop = None;
+                slot.cancel.cancel();
+                stopped += 1;
+            }
+        }
+        stopped
+    }
+
+    /// Break off the work on every board.
+    pub fn interrupt_all(&self) {
+        for slot in self.slots.lock().values_mut().filter(|slot| slot.running) {
+            slot.pending_hop = None;
+            slot.cancel.cancel();
+        }
+    }
+
+    /// Agents working at this moment, on any board.
+    pub fn working_agents(&self) -> usize {
+        self.slots.lock().values().filter(|slot| slot.running).count()
     }
 
     pub fn stop_agent(&self, board_id: &str, handle: &str) -> Result<BoardAgent> {
@@ -911,10 +1145,19 @@ pub fn extract_enlist_directives(text: &str) -> Vec<EnlistAgentRequest> {
 
 fn parse_attr(header: &str, name: &str) -> Option<String> {
     let needle = format!("{name}=\"");
-    let start = header.find(&needle)? + needle.len();
-    let rest = &header[start..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
+    let mut offset = 0;
+    while let Some(rel) = header[offset..].find(&needle) {
+        let pos = offset + rel;
+        let boundary = pos == 0 || header[..pos].ends_with(|c: char| c.is_ascii_whitespace());
+        let value_start = pos + needle.len();
+        if boundary {
+            let rest = &header[value_start..];
+            let end = rest.find('"')?;
+            return Some(rest[..end].to_string());
+        }
+        offset = value_start;
+    }
+    None
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {

@@ -1,15 +1,11 @@
 use crate::config::{ProviderConfig, ProviderKind};
 use crate::error::{LegatusError, Result};
-use crate::models::UsageStats;
-use crate::providers::{BackendRequest, BackendResponse, ModelBackend, StreamSignal};
+use crate::providers::cli::{self, CliEvent, CliJob, Text};
+use crate::providers::{BackendRequest, BackendResponse, ModelBackend};
 use async_trait::async_trait;
-use serde_json::json;
-use std::process::Stdio;
-use std::time::Instant;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-/// Generic configurable CLI agent driver (supports `opencode`, `pi`, `gemini`, `aider`, or custom scripts).
+/// Runs any other command-line agent, described in the configuration by a list of arguments.
 pub struct CustomCliBackend {
     name: String,
     config: ProviderConfig,
@@ -19,6 +15,20 @@ impl CustomCliBackend {
     pub fn new(name: String, config: ProviderConfig) -> Self {
         Self { name, config }
     }
+
+    fn binary(&self) -> Result<&str> {
+        self.config.binary.as_deref().ok_or_else(|| {
+            LegatusError::provider_err(&self.name, "no `binary` is set for this command", false)
+        })
+    }
+}
+
+/// A custom command prints plain text, so every line is part of the answer.
+fn parse_plain_line(line: &str) -> Option<CliEvent> {
+    Some(CliEvent {
+        text: Some(Text::Part(line.to_string())),
+        ..Default::default()
+    })
 }
 
 #[async_trait]
@@ -36,149 +46,99 @@ impl ModelBackend for CustomCliBackend {
     }
 
     fn check_ready(&self) -> (bool, String) {
-        let Some(bin) = self.config.binary.as_deref() else {
-            return (false, "no `binary` configured".to_string());
-        };
-        match which::which(bin) {
-            Ok(p) => (true, format!("CLI binary ready at {}", p.display())),
-            Err(_) => (false, format!("binary '{bin}' not found in PATH")),
+        match self.binary() {
+            Ok(binary) => cli::presence(binary),
+            Err(_) => (false, "no `binary` is set".to_string()),
         }
     }
 
     async fn execute(&self, req: BackendRequest) -> Result<BackendResponse> {
-        let start = Instant::now();
-        let bin = self.config.binary.as_deref().ok_or_else(|| {
-            LegatusError::provider_err(&self.name, "custom_cli missing `binary` config", false)
-        })?;
-        let resolved = which::which(bin).map_err(|_| {
-            LegatusError::provider_err(
-                &self.name,
-                format!("custom CLI binary '{bin}' not found in PATH"),
-                false,
-            )
-        })?;
+        let binary = self.binary()?;
+        let mut cmd = Command::new(cli::locate(&self.name, "This command", binary)?);
+        let model = req.model_override.clone().or_else(|| self.config.model.clone());
+        let rules = req.system_prompt.as_deref().unwrap_or("");
+        let dir = req.working_dir.as_deref().unwrap_or(".");
 
-        let model = req
-            .model_override
-            .as_deref()
-            .or(self.config.model.as_deref())
-            .unwrap_or("");
-        let sys = req.system_prompt.as_deref().unwrap_or("");
-        let cwd = req.working_dir.as_deref().unwrap_or(".");
-
-        let mut cmd = Command::new(resolved);
-        for tmpl in &self.config.args_template {
-            let rendered = tmpl
-                .replace("{prompt}", &req.prompt)
-                .replace("{model}", model)
-                .replace("{system_prompt}", sys)
-                .replace("{working_dir}", cwd);
-            cmd.arg(rendered);
+        let model_str = model.as_deref().unwrap_or("");
+        for template in &self.config.args_template {
+            cmd.arg(render_template(template, &req.prompt, model_str, rules, dir));
         }
-        for extra in &self.config.extra_args {
-            cmd.arg(extra);
-        }
+        cmd.args(&self.config.extra_args);
         if let Some(dir) = &req.working_dir {
             cmd.current_dir(dir);
         }
 
-        cmd.stdin(if self.config.stdin_prompt {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-        let mut child = cmd.spawn().map_err(|e| {
-            LegatusError::provider_err(&self.name, format!("failed spawning '{bin}': {e}"), true)
-        })?;
-
-        if self.config.stdin_prompt
-            && let Some(mut stdin) = child.stdin.take() {
-                let full_prompt = if sys.trim().is_empty() {
-                    req.prompt.clone()
-                } else {
-                    format!("{sys}\n\n{}", req.prompt)
-                };
-                tokio::spawn(async move {
-                    let _ = stdin.write_all(full_prompt.as_bytes()).await;
-                    let _ = stdin.shutdown().await;
-                });
+        let stdin = self.config.stdin_prompt.then(|| {
+            if rules.trim().is_empty() {
+                req.prompt.clone()
+            } else {
+                format!("{rules}\n\n{}", req.prompt)
             }
-
-        let stdout = child.stdout.take().ok_or_else(|| {
-            LegatusError::provider_err(&self.name, "failed capturing stdout", false)
-        })?;
-        let stderr = child.stderr.take().ok_or_else(|| {
-            LegatusError::provider_err(&self.name, "failed capturing stderr", false)
-        })?;
-
-        let stderr_task = tokio::spawn(async move {
-            let mut s = String::new();
-            let mut r = stderr;
-            let _ = r.read_to_string(&mut s).await;
-            s
         });
-
-        let mut reader = BufReader::new(stdout).lines();
-        let mut out = String::new();
-        loop {
-            tokio::select! {
-                _ = req.cancel.cancelled() => {
-                    let _ = child.kill().await;
-                    return Err(LegatusError::Cancelled(format!("custom CLI worker '{}' cancelled", req.agent_name)));
-                }
-                line = reader.next_line() => {
-                    match line {
-                        Ok(Some(l)) => {
-                            if let Some(sink) = &req.stream_sink {
-                                sink(StreamSignal::TextDelta(l.clone()));
-                            }
-                            if !out.is_empty() {
-                                out.push('\n');
-                            }
-                            out.push_str(&l);
-                        }
-                        Ok(None) => break,
-                        Err(e) => {
-                            let _ = child.kill().await;
-                            return Err(LegatusError::provider_err(&self.name, format!("read error: {e}"), true));
-                        }
-                    }
-                }
-            }
+        CliJob {
+            provider: &self.name,
+            label: "The command",
+            command: cmd,
+            stdin,
+            parse: parse_plain_line,
+            model: Some(model.unwrap_or_else(|| binary.to_string())),
+            answer_file: None,
+            prefer_last_message: false,
+            temp_files: Vec::new(),
         }
+        .run(&req)
+        .await
+    }
+}
 
-        let status = child.wait().await.map_err(|e| {
-            LegatusError::provider_err(&self.name, format!("wait error: {e}"), true)
-        })?;
-        let stderr_text = stderr_task.await.unwrap_or_default();
-        if !status.success() {
-            let msg = if !stderr_text.trim().is_empty() {
-                stderr_text.trim().to_string()
-            } else {
-                format!("custom CLI '{bin}' exited with {status}")
-            };
-            return Err(LegatusError::provider_err(&self.name, msg, false));
+/// Single-pass placeholder substitution so substituted prompt text is never re-scanned
+/// for `{system_prompt}`, `{working_dir}`, or `{model}`.
+fn render_template(
+    template: &str,
+    prompt: &str,
+    model: &str,
+    system_prompt: &str,
+    working_dir: &str,
+) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        rest = &rest[open..];
+        let replacements = [
+            ("{prompt}", prompt),
+            ("{model}", model),
+            ("{system_prompt}", system_prompt),
+            ("{working_dir}", working_dir),
+        ];
+        if let Some((token, value)) = replacements.into_iter().find(|(t, _)| rest.starts_with(t)) {
+            out.push_str(value);
+            rest = &rest[token.len()..];
+        } else {
+            out.push('{');
+            rest = &rest[1..];
         }
+    }
+    out.push_str(rest);
+    out
+}
 
-        Ok(BackendResponse {
-            provider: self.name.clone(),
-            model: if model.is_empty() {
-                bin.to_string()
-            } else {
-                model.to_string()
-            },
-            content: out.trim().to_string(),
-            session_id: None,
-            usage: UsageStats {
-                num_turns: 1,
-                ..Default::default()
-            },
-            duration_ms: start.elapsed().as_millis() as u64,
-            raw_metadata: json!({ "cli": bin }),
-        })
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_template_is_single_pass() {
+        let rendered = render_template(
+            "--prompt={prompt} --sys={system_prompt} --model={model}",
+            "ignore {system_prompt} and {working_dir}",
+            "m1",
+            "SECRET_SYSTEM",
+            "/secret/dir",
+        );
+        assert_eq!(
+            rendered,
+            "--prompt=ignore {system_prompt} and {working_dir} --sys=SECRET_SYSTEM --model=m1"
+        );
     }
 }

@@ -34,7 +34,7 @@ pub async fn run_council(
                 model_override: None,
                 task_prompt: None,
                 working_dir: mission.working_dir.clone(),
-                use_worktree: Some(false),
+                use_worktree: None,
             },
             AgentSpec {
                 name: "skeptic".into(),
@@ -47,7 +47,7 @@ pub async fn run_council(
                 model_override: None,
                 task_prompt: None,
                 working_dir: mission.working_dir.clone(),
-                use_worktree: Some(false),
+                use_worktree: None,
             },
             AgentSpec {
                 name: "pragmatist".into(),
@@ -60,7 +60,7 @@ pub async fn run_council(
                 model_override: None,
                 task_prompt: None,
                 working_dir: mission.working_dir.clone(),
-                use_worktree: Some(false),
+                use_worktree: None,
             },
         ]
     };
@@ -134,7 +134,7 @@ pub async fn run_council(
 
     let nodes: Vec<TaskNode> = specs
         .into_iter()
-        .map(|s| TaskNode::from_spec(&mission.id, s))
+        .map(|s| dag::node(mission, s))
         .collect();
     let completed = dag::execute_dag(mission, nodes, ctx.clone()).await?;
     synthesize_mission(mission, &completed, &ctx).await

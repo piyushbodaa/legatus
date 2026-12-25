@@ -1,0 +1,22 @@
+{"type":"system","subtype":"init","model":"","session_id":""}
+{"type":"tool_use","name":"terminal","tool_call_id":"id-1","input":{"command":"ls"}}
+{"type":"tool_result","name":"terminal","tool_call_id":"id-1","output":"{\"output\": \"hello.txt\", \"exit_code\": 0, \"error\": null}","duration_ms":197,"is_error":false}
+{"type":"text","text":"\n\nThe directory contains one"}
+{"type":"text","text":" file: hello.txt.\n\n"}
+{"type":"text","text":"Roman legions were"}
+{"type":"text","text":" the backbone of Rome"}
+{"type":"text","text":"'s military might, each comprising"}
+{"type":"text","text":" several"}
+{"type":"text","text":" thousand highly"}
+{"type":"text","text":" disciplined soldiers whose"}
+{"type":"text","text":" superior"}
+{"type":"text","text":" organization, engineering"}
+{"type":"text","text":" skill"}
+{"type":"text","text":", and battlefield"}
+{"type":"text","text":" tactics enabled"}
+{"type":"text","text":" Rome to conquer and"}
+{"type":"text","text":" hold"}
+{"type":"text","text":" a"}
+{"type":"text","text":" vast empire for"}
+{"type":"text","text":" centuries."}
+{"type":"result","session_id":"local-1","exit_code":0,"text":"The directory contains one file: hello.txt.\n\nRoman legions were the backbone of Rome's military might, each comprising several thousand highly disciplined soldiers whose superior organization, engineering skill, and battlefield tactics enabled Rome to conquer and hold a vast empire for centuries.","tokens":{"input":25109,"output":82,"total":25191,"cache_read":24832,"cache_write":0},"duration_ms":4672}

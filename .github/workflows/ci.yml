@@ -19,6 +19,15 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --all-targets
 
+  rust-msrv:
+    name: Rust MSRV 1.89 (check)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --all-targets
+
   website:
     name: Website (astro check & build)
     runs-on: ubuntu-latest

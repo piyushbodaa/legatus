@@ -10,6 +10,8 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -27,9 +29,35 @@ pub struct SystemStats {
     pub total_cost_usd: f64,
 }
 
+/// One line in the list of everything you have started: a board, or a mission together
+/// with the orders that followed it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CampaignSummary {
+    /// Board id, or the id of the first mission.
+    pub id: String,
+    /// The most recent mission. Same as `id` for a board.
+    pub latest: String,
+    pub is_board: bool,
+    pub title: String,
+    pub topology: Option<Topology>,
+    /// Status of the board, or of the most recent mission.
+    pub status: String,
+    pub working_dir: Option<String>,
+    pub agents: usize,
+    pub working: usize,
+    pub orders: usize,
+    pub messages: u64,
+    pub tokens: u64,
+    pub cost_usd: f64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
+    /// Held for as long as this process uses the database. See [`Store::open`].
+    _in_use: Option<Arc<File>>,
 }
 
 impl Store {
@@ -47,9 +75,9 @@ impl Store {
 
         conn.execute_batch(
             r#"
+            PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
-            PRAGMA busy_timeout = 5000;
             PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS missions (
@@ -249,12 +277,222 @@ impl Store {
                 UNIQUE(board_id, seq)
             );
             CREATE INDEX IF NOT EXISTS idx_board_messages_board_seq ON board_messages(board_id, seq);
+            CREATE INDEX IF NOT EXISTS idx_boards_updated ON boards(updated_at);
+            CREATE INDEX IF NOT EXISTS idx_missions_created ON missions(created_at);
+
+            CREATE TABLE IF NOT EXISTS preferences (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             "#,
         )?;
 
+        // Everyone who has the database open holds a shared lock on a file next to it. If we
+        // can lock it alone, nobody else is running, so work still marked as running is left
+        // over from a Legatus that was closed or killed.
+        let mut in_use = None;
+        if path != ":memory:"
+            && let Ok(file) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(format!("{path}.lock"))
+        {
+            if file.try_lock().is_ok() {
+                close_unfinished_work(&conn)?;
+                #[cfg(not(unix))]
+                let _ = file.unlock();
+            }
+            // Blocking shared lock ensures we never run unlocked if another process is
+            // briefly finishing recovery, and atomically downgrades on Unix `flock`.
+            let _ = file.lock_shared();
+            in_use = Some(Arc::new(file));
+        }
+
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            _in_use: in_use,
         })
+    }
+
+    /// Boards only, newest first, as campaign summaries.
+    pub fn list_board_campaigns(&self, limit: usize) -> Result<Vec<CampaignSummary>> {
+        let conn = self.conn.lock();
+        let mut found = Vec::new();
+        let mut boards = conn.prepare(
+            r#"
+            SELECT b.*,
+                (SELECT COUNT(*) FROM board_agents a WHERE a.board_id = b.id) AS agents,
+                (SELECT COUNT(*) FROM board_agents a WHERE a.board_id = b.id AND a.state = 'working') AS working,
+                (SELECT COUNT(*) FROM board_messages m WHERE m.board_id = b.id AND m.sender_kind = 'human') AS orders
+            FROM boards b ORDER BY b.updated_at DESC LIMIT ?1
+            "#,
+        )?;
+        let rows = boards.query_map(params![limit as i64], |r| {
+            let board = row_to_board(r)?;
+            Ok(CampaignSummary {
+                latest: board.id.clone(),
+                id: board.id,
+                is_board: true,
+                title: board.name,
+                topology: None,
+                status: board.status.as_str().to_string(),
+                working_dir: board.working_dir,
+                agents: r.get::<_, i64>("agents")? as usize,
+                working: r.get::<_, i64>("working")? as usize,
+                orders: r.get::<_, i64>("orders")? as usize,
+                messages: board.message_count,
+                tokens: board.usage.input_tokens + board.usage.output_tokens,
+                cost_usd: board.usage.cost_usd,
+                created_at: board.created_at,
+                updated_at: board.updated_at,
+            })
+        })?;
+        for row in rows {
+            found.push(row?);
+        }
+        Ok(found)
+    }
+
+    /// Everything started so far, newest first: boards, and missions grouped with the
+    /// orders that followed them.
+    pub fn list_campaigns(&self, limit: usize) -> Result<Vec<CampaignSummary>> {
+        let mut found = self.list_board_campaigns(limit)?;
+        let conn = self.conn.lock();
+
+        // Pick the newest `limit` campaigns by latest activity first, then load every mission
+        // belonging to those campaigns so multi-order campaigns are never split by LIMIT.
+        let mut missions = conn.prepare(
+            r#"
+            WITH roots AS (
+                SELECT
+                    COALESCE(json_extract(config_json, '$.metadata.campaign'), id) AS root_id,
+                    MAX(COALESCE(completed_at, started_at, created_at)) AS last_at
+                FROM missions
+                GROUP BY root_id
+                ORDER BY last_at DESC
+                LIMIT ?1
+            )
+            SELECT m.*,
+                (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id) AS agents,
+                (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.status IN ('running', 'verifying')) AS working
+            FROM missions m
+            WHERE COALESCE(json_extract(m.config_json, '$.metadata.campaign'), m.id) IN (SELECT root_id FROM roots)
+            ORDER BY m.created_at DESC
+            "#,
+        )?;
+        let rows = missions.query_map(params![limit as i64], |r| {
+            Ok((
+                row_to_mission(r)?,
+                r.get::<_, i64>("agents")? as usize,
+                r.get::<_, i64>("working")? as usize,
+            ))
+        })?;
+        let mut at: HashMap<String, usize> = HashMap::new();
+        for row in rows {
+            let (mission, agents, working) = row?;
+            let root = campaign_of(&mission).to_string();
+            let tokens = mission.usage.input_tokens + mission.usage.output_tokens;
+            let updated_at = mission.completed_at.or(mission.started_at).unwrap_or(mission.created_at);
+            if let Some(&i) = at.get(&root) {
+                let campaign = &mut found[i];
+                campaign.orders += 1;
+                campaign.messages += agents as u64;
+                campaign.tokens += tokens;
+                campaign.cost_usd += mission.usage.cost_usd;
+                if updated_at > campaign.updated_at {
+                    campaign.updated_at = updated_at;
+                }
+                // The first order names the campaign.
+                campaign.title = mission.title;
+                campaign.created_at = mission.created_at;
+                continue;
+            }
+            at.insert(root.clone(), found.len());
+            found.push(CampaignSummary {
+                id: root,
+                latest: mission.id,
+                is_board: false,
+                title: mission.title,
+                topology: Some(mission.topology),
+                status: mission.status.as_str().to_string(),
+                working_dir: mission.working_dir,
+                agents,
+                working,
+                orders: 1,
+                messages: agents as u64,
+                tokens,
+                cost_usd: mission.usage.cost_usd,
+                created_at: mission.created_at,
+                updated_at,
+            });
+        }
+        found.sort_by_key(|c| std::cmp::Reverse(c.updated_at));
+        found.truncate(limit);
+        Ok(found)
+    }
+
+    /// Every mission of a campaign, oldest first.
+    pub fn campaign_missions(&self, campaign_id: &str) -> Result<Vec<Mission>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT * FROM missions
+            WHERE id = ?1 OR json_extract(config_json, '$.metadata.campaign') = ?1
+            ORDER BY created_at
+            "#,
+        )?;
+        let rows = stmt.query_map(params![campaign_id], row_to_mission)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The full id for the start of one, as people type it. `last` is the newest mission.
+    pub fn resolve_mission(&self, prefix: &str) -> Result<String> {
+        self.resolve("missions", "created_at", prefix)
+    }
+
+    pub fn resolve_board(&self, prefix: &str) -> Result<String> {
+        self.resolve("boards", "updated_at", prefix)
+    }
+
+    fn resolve(&self, table: &str, newest: &str, prefix: &str) -> Result<String> {
+        let prefix = prefix.trim();
+        if prefix.is_empty() {
+            return Err(LegatusError::Validation("id prefix cannot be empty".into()));
+        }
+        let conn = self.conn.lock();
+        let ids: Vec<String> = if prefix == "last" {
+            conn.prepare(&format!("SELECT id FROM {table} ORDER BY {newest} DESC LIMIT 1"))?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        } else {
+            conn.prepare(&format!("SELECT id FROM {table} WHERE substr(id, 1, length(?1)) = ?1 LIMIT 2"))?
+                .query_map(params![prefix], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        match ids.as_slice() {
+            [id] => Ok(id.clone()),
+            [] if prefix == "last" => Err(LegatusError::NotFound("nothing has been started yet".into())),
+            [] => Err(LegatusError::NotFound(format!("nothing has an id starting with '{prefix}'"))),
+            _ => Err(LegatusError::Validation(format!("more than one id starts with '{prefix}'"))),
+        }
+    }
+
+    pub fn preference(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock();
+        Ok(conn
+            .query_row("SELECT value FROM preferences WHERE key = ?1", params![key], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn set_preference(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.lock().execute(
+            "INSERT INTO preferences (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
     }
 
     pub fn insert_mission(&self, m: &Mission) -> Result<()> {
@@ -336,7 +574,7 @@ impl Store {
                 error = COALESCE(?3, error),
                 started_at = COALESCE(started_at, ?4),
                 completed_at = COALESCE(?5, completed_at)
-            WHERE id = ?6
+            WHERE id = ?6 AND status NOT IN ('completed', 'failed', 'cancelled')
             "#,
             params![
                 status.as_str(),
@@ -348,6 +586,25 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    /// Whether somebody recalled a mission. That can be another process, which has no other
+    /// way to reach the one that is carrying it out.
+    pub fn is_recalled(&self, mission_id: &str) -> Result<bool> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached("SELECT status = 'cancelled' FROM missions WHERE id = ?1")?;
+        Ok(stmt.query_row(params![mission_id], |r| r.get(0)).optional()?.unwrap_or(false))
+    }
+
+    /// Whether an agent was sent away, alone or with its whole board.
+    pub fn is_dismissed(&self, board_id: &str, handle: &str) -> Result<bool> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT a.state = 'stopped' OR b.status = 'stopped'
+             FROM board_agents a JOIN boards b ON b.id = a.board_id
+             WHERE a.board_id = ?1 AND a.handle = ?2",
+        )?;
+        Ok(stmt.query_row(params![board_id, handle], |r| r.get(0)).optional()?.unwrap_or(false))
     }
 
     pub fn add_mission_usage(&self, mission_id: &str, usage: &UsageStats) -> Result<()> {
@@ -488,6 +745,13 @@ impl Store {
         Ok(out)
     }
 
+    pub fn get_task(&self, task_id: &str) -> Result<TaskNode> {
+        let conn = self.conn.lock();
+        conn.query_row("SELECT * FROM tasks WHERE id = ?1", params![task_id], row_to_task)
+            .optional()?
+            .ok_or_else(|| LegatusError::NotFound(format!("task '{task_id}'")))
+    }
+
     pub fn insert_agent_run(&self, run: &AgentRun) -> Result<()> {
         let conn = self.conn.lock();
         conn.execute(
@@ -549,10 +813,11 @@ impl Store {
         value: &Value,
         author: &str,
     ) -> Result<BlackboardEntry> {
-        let conn = self.conn.lock();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = Utc::now();
         let value_json = serde_json::to_string(value)?;
-        let current_version: Option<i64> = conn
+        let current_version: Option<i64> = tx
             .query_row(
                 "SELECT version FROM blackboard WHERE mission_id = ?1 AND key = ?2",
                 params![mission_id, key],
@@ -561,7 +826,7 @@ impl Store {
             .optional()?;
         let next_version = current_version.unwrap_or(0) + 1;
 
-        conn.execute(
+        tx.execute(
             r#"
             INSERT INTO blackboard (mission_id, key, value_json, author, version, updated_at)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -580,6 +845,7 @@ impl Store {
                 now.to_rfc3339(),
             ],
         )?;
+        tx.commit()?;
 
         Ok(BlackboardEntry {
             mission_id: mission_id.to_string(),
@@ -984,6 +1250,43 @@ impl Store {
         Ok(())
     }
 
+    /// Advance an agent's read watermark without changing session or stats.
+    pub fn advance_board_agent_seq(&self, board_id: &str, handle: &str, seq: u64) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE board_agents SET last_seen_seq = MAX(last_seen_seq, ?1)
+             WHERE board_id = ?2 AND handle = ?3",
+            params![seq as i64, board_id, handle],
+        )?;
+        Ok(())
+    }
+
+    /// A turn that was broken off: keep its session, and do not ask for the same again.
+    pub fn end_board_agent_turn_early(
+        &self,
+        board_id: &str,
+        handle: &str,
+        last_seen_seq: u64,
+        session: Option<(&str, &str)>,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE board_agents SET last_seen_seq = MAX(last_seen_seq, ?1)
+             WHERE board_id = ?2 AND handle = ?3",
+            params![last_seen_seq as i64, board_id, handle],
+        )?;
+        if let Some((provider, session_id)) = session {
+            tx.execute(
+                "UPDATE board_agents SET last_provider = ?1, session_id = ?2
+                 WHERE board_id = ?3 AND handle = ?4",
+                params![provider, session_id, board_id, handle],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_board_agent_turn(
         &self,
@@ -995,9 +1298,10 @@ impl Store {
         last_seen_seq: u64,
         usage: &UsageStats,
     ) -> Result<()> {
-        let conn = self.conn.lock();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = Utc::now().to_rfc3339();
-        conn.execute(
+        tx.execute(
             r#"
             UPDATE board_agents
             SET session_id = COALESCE(?1, session_id),
@@ -1028,7 +1332,7 @@ impl Store {
                 handle,
             ],
         )?;
-        conn.execute(
+        tx.execute(
             r#"
             UPDATE boards
             SET input_tokens = input_tokens + ?1,
@@ -1049,19 +1353,21 @@ impl Store {
                 board_id,
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn insert_board_message(&self, mut msg: BoardMessage) -> Result<BoardMessage> {
-        let conn = self.conn.lock();
-        let next_seq: i64 = conn.query_row(
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let next_seq: i64 = tx.query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM board_messages WHERE board_id = ?1",
             params![msg.board_id],
             |r| r.get(0),
         )?;
         msg.seq = next_seq as u64;
         let mentions_json = serde_json::to_string(&msg.mentions)?;
-        conn.execute(
+        tx.execute(
             r#"
             INSERT INTO board_messages (
                 id, board_id, seq, sender, sender_kind, mentions_json, content,
@@ -1093,10 +1399,11 @@ impl Store {
                 msg.created_at.to_rfc3339(),
             ],
         )?;
-        conn.execute(
+        tx.execute(
             "UPDATE boards SET message_count = message_count + 1, updated_at = ?1 WHERE id = ?2",
             params![msg.created_at.to_rfc3339(), msg.board_id],
         )?;
+        tx.commit()?;
         Ok(msg)
     }
 
@@ -1263,6 +1570,35 @@ impl Store {
             totals,
         })
     }
+}
+
+/// Why something ended that nobody recalled.
+pub const CLOSED: &str = "Legatus was closed before this finished.";
+
+/// The campaign a mission belongs to. The first mission of one gives it its id.
+pub fn campaign_of(mission: &Mission) -> &str {
+    mission
+        .config_json
+        .pointer("/metadata/campaign")
+        .and_then(Value::as_str)
+        .unwrap_or(&mission.id)
+}
+
+/// Mark what a closed Legatus left behind, so nothing looks busy forever.
+fn close_unfinished_work(conn: &Connection) -> Result<()> {
+    let now = Utc::now().to_rfc3339();
+    conn.execute(
+        "UPDATE missions SET status = 'cancelled', error = ?1, completed_at = ?2
+         WHERE status NOT IN ('completed', 'failed', 'cancelled')",
+        params![CLOSED, now],
+    )?;
+    conn.execute(
+        "UPDATE tasks SET status = 'cancelled', error = ?1, completed_at = ?2
+         WHERE status NOT IN ('completed', 'failed', 'skipped', 'cancelled')",
+        params![CLOSED, now],
+    )?;
+    conn.execute("UPDATE board_agents SET state = 'waiting' WHERE state = 'working'", [])?;
+    Ok(())
 }
 
 fn parse_dt(s: &str) -> DateTime<Utc> {
