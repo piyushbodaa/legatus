@@ -12,7 +12,6 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde::Serialize;
 use std::io::{IsTerminal, Write};
-use std::net::SocketAddr;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -116,7 +115,7 @@ pub fn campaigns(campaigns: &[CampaignSummary]) {
         return;
     }
     let wide = if pen.is_terminal() { columns() } else { 160 };
-    let title = wide.saturating_sub(2 + 10 + 12 + 14 + 9 + 5).max(16);
+    let title = wide.saturating_sub(2 + 10 + 12 + 14 + 5).max(16);
     for c in campaigns {
         let running = tui::is_running(c);
         let sign = match c.status.as_str() {
@@ -130,7 +129,6 @@ pub fn campaigns(campaigns: &[CampaignSummary]) {
             (n, 0) => format!("{n} agents"),
             (n, w) => format!("{w} of {n} busy"),
         };
-        let cost = if c.cost_usd > 0.0 { format!("${:.2}", c.cost_usd) } else { String::new() };
         let line = Line::from(vec![
             sign,
             cell(&c.id[..c.id.len().min(8)], 10, theme::DIM),
@@ -138,7 +136,6 @@ pub fn campaigns(campaigns: &[CampaignSummary]) {
             Span::raw("  "),
             cell(formation_name(c.topology), 12, theme::SOFT),
             cell(&agents, 14, theme::SOFT),
-            cell(&cost, 9, theme::SOFT),
             span(age((chrono::Utc::now() - c.updated_at).num_seconds()), theme::DIM),
         ]);
         println!("{}", pen.write(&line));
@@ -174,10 +171,8 @@ pub async fn muster(engine: &OrchestratorEngine, army: &Army, config: Option<&Pa
         let (sign, note) = if cohort.ready {
             let path = paths.get(&cohort.provider).map_or("", String::as_str);
             (span("● ", cohort_color(Some(cohort))), short_path(path, columns().saturating_sub(names + ids + 16)))
-        } else if cohort.is_agent() {
-            (span("○ ", theme::DIM), "not installed".to_string())
         } else {
-            (span("○ ", theme::DIM), paths.get(&cohort.provider).cloned().unwrap_or_default())
+            (span("○ ", theme::DIM), cohort.missing().to_string())
         };
         let color = if cohort.ready { theme::TEXT } else { theme::DIM };
         show(vec![
@@ -189,7 +184,6 @@ pub async fn muster(engine: &OrchestratorEngine, army: &Army, config: Option<&Pa
         ]);
     }
 
-    let stats = engine.store.get_system_stats()?;
     let count = engine.store.list_campaigns(10_000)?.len();
     let settings = match config.map(Path::to_path_buf).or_else(LegatusConfig::find) {
         Some(path) => short_path(&path.display().to_string(), 80),
@@ -200,9 +194,6 @@ pub async fn muster(engine: &OrchestratorEngine, army: &Army, config: Option<&Pa
         1 => ", 1 campaign".to_string(),
         n => format!(", {n} campaigns"),
     });
-    if stats.total_cost_usd > 0.0 {
-        records.push_str(&format!(", ${:.2} in all", stats.total_cost_usd));
-    }
     println!();
     show(vec![span("Settings  ", theme::DIM), span(settings, theme::TEXT)]);
     show(vec![span("Records   ", theme::DIM), span(records, theme::TEXT)]);
@@ -211,21 +202,6 @@ pub async fn muster(engine: &OrchestratorEngine, army: &Army, config: Option<&Pa
         println!("To look around before that, try `legatus drill`.");
     }
     Ok(())
-}
-
-pub fn serving(address: SocketAddr, army: &Army) {
-    let pen = Pen::stdout();
-    let ready: Vec<&str> = army.cohorts.iter().filter(|c| c.ready).map(|c| c.name.as_str()).collect();
-    let rows = [
-        ("HTTP", format!("http://{address}/api/v1")),
-        ("Events", format!("ws://{address}/api/v1/ws")),
-        ("Cohorts", if ready.is_empty() { "none is ready".into() } else { ready.join(", ") }),
-    ];
-    let title = vec![span("▛▜ ", theme::RED), Span::styled("Legatus is listening", theme::bold(theme::TEXT))];
-    println!("{}", pen.write(&Line::from(title)));
-    for (name, value) in rows {
-        println!("{}", pen.write(&Line::from(vec![cell(name, 10, theme::DIM), span(value, theme::TEXT)])));
-    }
 }
 
 #[cfg(test)]

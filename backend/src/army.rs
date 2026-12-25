@@ -71,7 +71,7 @@ pub fn formation_name(topology: Option<Topology>) -> &'static str {
     }
 }
 
-/// An agent CLI, or a model API, that can be sent into the field.
+/// An agent CLI that can be sent into the field.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cohort {
     /// What you type: `claude`, `codex`.
@@ -96,7 +96,7 @@ impl Cohort {
 
     /// Why it cannot take part.
     pub fn missing(&self) -> &'static str {
-        if self.is_agent() { "not installed" } else { "no API key" }
+        "not installed"
     }
 
     pub fn is_simulated(&self) -> bool {
@@ -263,8 +263,6 @@ pub struct Standing {
     pub tribune: bool,
     /// Each agent works in a git worktree of its own.
     pub worktrees: bool,
-    /// Stop when this much has been spent, in USD. Zero means no limit.
-    pub budget_usd: f64,
 }
 
 impl Standing {
@@ -319,7 +317,6 @@ impl Standing {
             council_rounds: None,
             enable_critic: self.tribune,
             max_revisions: None,
-            max_budget_usd: (self.budget_usd > 0.0).then_some(self.budget_usd),
             task_timeout_secs: None,
             use_worktree: self.worktrees.then_some(true),
             allow_dynamic_spawning: false,
@@ -359,7 +356,6 @@ impl Standing {
             max_concurrency: None,
             max_messages: None,
             max_hops: None,
-            max_budget_usd: (self.budget_usd > 0.0).then_some(self.budget_usd),
             agents,
             initial_message: Some(message),
         }

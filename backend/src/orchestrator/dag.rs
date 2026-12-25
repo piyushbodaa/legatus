@@ -8,7 +8,7 @@ use crate::models::{
 use crate::orchestrator::prompts;
 use crate::providers::tool::ToolKind;
 use crate::providers::{BackendRequest, StreamSignal, StreamSink};
-use crate::router::{BudgetGuard, ModelRouter};
+use crate::router::ModelRouter;
 use crate::store::Store;
 use chrono::Utc;
 use parking_lot::Mutex;
@@ -97,7 +97,6 @@ pub struct DagRunContext {
     pub events: EventBus,
     pub blackboard: Blackboard,
     pub router: ModelRouter,
-    pub budget: BudgetGuard,
     pub timeout_secs: u64,
     pub allow_dynamic_spawning: bool,
     pub max_dynamic_tasks: usize,
@@ -399,7 +398,6 @@ async fn run_single_task(
             json_schema: None,
             max_tokens: None,
             temperature: None,
-            max_budget_usd: None,
             stream_sink: Some(stream_sink),
             cancel: ctx.cancel.clone(),
         };
@@ -418,7 +416,6 @@ async fn run_single_task(
                 &route,
                 req,
                 ctx.timeout_secs,
-                Some(&ctx.budget),
             )
             .await;
 
@@ -496,7 +493,6 @@ async fn run_single_task(
                         json_schema: Some(prompts::critic_json_schema()),
                         max_tokens: Some(1024),
                         temperature: Some(0.1),
-                        max_budget_usd: None,
                         stream_sink: Some(make_stream_sink(
                             ctx.events.clone(),
                             mission.id.clone(),
@@ -514,7 +510,6 @@ async fn run_single_task(
                             critic_route,
                             critic_req,
                             ctx.timeout_secs,
-                            Some(&ctx.budget),
                         )
                         .await
                     {
@@ -630,14 +625,9 @@ async fn run_single_task(
                                 continue 'cycles;
                             }
                         }
-                        Err(e @ (LegatusError::Cancelled(_) | LegatusError::BudgetExceeded { .. })) => {
-                            let is_cancelled = matches!(e, LegatusError::Cancelled(_));
+                        Err(e @ LegatusError::Cancelled(_)) => {
                             let err_msg = e.to_string();
-                            task.status = if is_cancelled {
-                                TaskStatus::Cancelled
-                            } else {
-                                TaskStatus::Failed
-                            };
+                            task.status = TaskStatus::Cancelled;
                             task.error = Some(err_msg.clone());
                             task.completed_at = Some(Utc::now());
                             let _ = ctx.store.upsert_task(&task);

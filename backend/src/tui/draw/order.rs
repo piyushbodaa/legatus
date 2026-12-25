@@ -188,9 +188,6 @@ fn labels(app: &mut App, area: Rect, buf: &mut Buffer, receivers: Option<Vec<Str
     if app.standing.worktrees {
         terms.extend([dot(), span("worktrees", theme::SOFT)]);
     }
-    if app.standing.budget_usd > 0.0 {
-        terms.extend([dot(), span(format!("${:.2}", app.standing.budget_usd), theme::SOFT)]);
-    }
     let chosen = app.army.chosen(&app.standing.cohorts);
     let named = |short: bool| {
         let mut spans = Vec::new();
@@ -241,22 +238,14 @@ pub fn short_path(path: &str, max: usize) -> String {
     fit(parts.last().copied().unwrap_or(""), max)
 }
 
-/// The keys that do something useful at this moment, and what it has cost so far.
+/// The keys that do something useful at this moment, and the tokens used so far.
 pub fn draw_bar(app: &App, area: Rect, buf: &mut Buffer) {
     let mut right = area.right() - 1;
     if let Some(usage) = app.usage() {
         let tokens = usage.input_tokens + usage.output_tokens;
-        let mut spans = Vec::new();
         if tokens > 0 {
-            spans.push(span(format!("{} tokens", amount(tokens)), theme::DIM));
+            right = put_right(buf, right, area.y, vec![span(format!("{} tokens", amount(tokens)), theme::DIM)]);
         }
-        if usage.cost_usd > 0.0 {
-            if !spans.is_empty() {
-                spans.push(span(" · ", theme::FAINT));
-            }
-            spans.push(span(format!("${:.2}", usage.cost_usd), theme::SOFT));
-        }
-        right = put_right(buf, right, area.y, spans);
     }
 
     let mut x = area.x + 1;

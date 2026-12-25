@@ -1,17 +1,13 @@
 pub mod agy_cli;
-pub mod anthropic;
 pub mod claude_cli;
 pub mod cli;
 pub mod codex_cli;
 pub mod custom_cli;
 pub mod drill;
-pub mod gemini;
 pub mod grok_cli;
 pub mod hermes_cli;
 pub mod mock;
 pub mod muse_cli;
-pub mod ollama;
-pub mod openai;
 pub mod opencode_cli;
 pub mod tool;
 
@@ -46,7 +42,7 @@ pub enum StreamSignal {
 
 pub type StreamSink = Arc<dyn Fn(StreamSignal) + Send + Sync>;
 
-/// Normalized invocation request sent to any CLI agent or HTTP LLM backend.
+/// Normalized invocation request sent to any CLI agent backend.
 #[derive(Clone, Default)]
 pub struct BackendRequest {
     pub agent_name: String,
@@ -66,7 +62,6 @@ pub struct BackendRequest {
     pub json_schema: Option<Value>,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
-    pub max_budget_usd: Option<f64>,
     pub stream_sink: Option<StreamSink>,
     pub cancel: CancellationToken,
 }
@@ -84,7 +79,7 @@ impl std::fmt::Debug for BackendRequest {
     }
 }
 
-/// Normalized response from any CLI agent or HTTP LLM backend.
+/// Normalized response from any CLI agent backend.
 #[derive(Debug, Clone)]
 pub struct BackendResponse {
     pub provider: String,
@@ -96,7 +91,7 @@ pub struct BackendResponse {
     pub raw_metadata: Value,
 }
 
-/// Runtime availability & capability status reported by `legatus muster` and `/api/v1/providers`.
+/// Runtime availability & capability status reported by `legatus muster`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderStatus {
     pub name: String,
@@ -118,10 +113,10 @@ pub trait ModelBackend: Send + Sync {
         self.kind().is_cli()
     }
 
-    /// Fast, non-billable readiness probe (e.g. binary in PATH, API key present).
+    /// Fast readiness probe (e.g. binary in PATH).
     fn check_ready(&self) -> (bool, String);
 
-    /// Execute the prompt (either via CLI subprocess or HTTP LLM API).
+    /// Execute the prompt via a CLI subprocess.
     async fn execute(&self, req: BackendRequest) -> Result<BackendResponse>;
 }
 
@@ -139,11 +134,6 @@ pub struct RegisteredBackend {
 
 impl ProviderRegistry {
     pub fn from_config(cfg: &LegatusConfig) -> Self {
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("legatus/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-
         let mut map = BTreeMap::new();
         for (name, pcfg) in &cfg.providers {
             let backend: Arc<dyn ModelBackend> = match pcfg.kind {
@@ -171,26 +161,6 @@ impl ProviderRegistry {
                 ProviderKind::CustomCli => {
                     Arc::new(custom_cli::CustomCliBackend::new(name.clone(), pcfg.clone()))
                 }
-                ProviderKind::OpenAi => Arc::new(openai::OpenAiBackend::new(
-                    name.clone(),
-                    pcfg.clone(),
-                    http.clone(),
-                )),
-                ProviderKind::Anthropic => Arc::new(anthropic::AnthropicBackend::new(
-                    name.clone(),
-                    pcfg.clone(),
-                    http.clone(),
-                )),
-                ProviderKind::Gemini => Arc::new(gemini::GeminiBackend::new(
-                    name.clone(),
-                    pcfg.clone(),
-                    http.clone(),
-                )),
-                ProviderKind::Ollama => Arc::new(ollama::OllamaBackend::new(
-                    name.clone(),
-                    pcfg.clone(),
-                    http.clone(),
-                )),
                 ProviderKind::Drill => {
                     Arc::new(drill::DrillBackend::new(name.clone(), pcfg.clone()))
                 }
@@ -243,14 +213,4 @@ impl ProviderRegistry {
             })
             .collect()
     }
-}
-
-pub fn estimate_cost_usd(
-    input_tokens: u64,
-    output_tokens: u64,
-    input_per_million: f64,
-    output_per_million: f64,
-) -> f64 {
-    (input_tokens as f64 / 1_000_000.0) * input_per_million
-        + (output_tokens as f64 / 1_000_000.0) * output_per_million
 }

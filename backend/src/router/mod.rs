@@ -15,60 +15,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
-/// Shared mission budget guard checked before and after every model invocation.
-#[derive(Clone)]
-pub struct BudgetGuard {
-    limit_usd: f64,
-    spent_usd: Arc<Mutex<f64>>,
-}
-
-impl BudgetGuard {
-    pub fn new(limit_usd: f64) -> Self {
-        Self::with_spent(limit_usd, 0.0)
-    }
-
-    pub fn with_spent(limit_usd: f64, spent_usd: f64) -> Self {
-        Self {
-            limit_usd,
-            spent_usd: Arc::new(Mutex::new(spent_usd.max(0.0))),
-        }
-    }
-
-    pub fn check(&self) -> Result<()> {
-        if self.limit_usd <= 0.0 {
-            return Ok(());
-        }
-        let spent = *self.spent_usd.lock();
-        if spent >= self.limit_usd {
-            return Err(LegatusError::BudgetExceeded {
-                spent,
-                limit: self.limit_usd,
-            });
-        }
-        Ok(())
-    }
-
-    pub fn record(&self, cost_usd: f64) -> Result<()> {
-        let mut g = self.spent_usd.lock();
-        *g += cost_usd;
-        if self.limit_usd > 0.0 && *g > self.limit_usd {
-            return Err(LegatusError::BudgetExceeded {
-                spent: *g,
-                limit: self.limit_usd,
-            });
-        }
-        Ok(())
-    }
-
-    pub fn remaining(&self) -> Option<f64> {
-        if self.limit_usd <= 0.0 {
-            return None;
-        }
-        let spent = *self.spent_usd.lock();
-        Some((self.limit_usd - spent).max(0.0))
-    }
-}
-
 struct InFlightGuard<'a>(&'a AtomicUsize);
 
 impl<'a> InFlightGuard<'a> {
@@ -108,8 +54,8 @@ struct ProviderRuntime {
     breaker: Arc<CircuitBreaker>,
 }
 
-/// Smart Model & Agent Router supporting role-based routing, multi-CLI load balancing,
-/// automatic failover, circuit breakers, concurrency caps, timeouts, and budget guards.
+/// Smart Agent Router supporting role-based routing, multi-CLI load balancing,
+/// automatic failover, circuit breakers, concurrency caps, and timeouts.
 #[derive(Clone)]
 pub struct ModelRouter {
     registry: ProviderRegistry,
@@ -211,7 +157,7 @@ impl ModelRouter {
     /// Resolve a route specification into an ordered list of candidate provider names and retry count.
     /// Supports:
     /// - Configured route names (`"commander"`, `"legionnaire"`, `"critic"`)
-    /// - Single direct provider names (`"claude-cli"`, `"codex-cli"`, `"openai"`)
+    /// - Single direct provider names (`"claude-cli"`, `"codex-cli"`, `"grok-cli"`)
     /// - Pools that share the work (`"claude-cli,codex-cli"`)
     /// - Lines, where the next one steps in if the one before fails (`"claude-cli>codex-cli"`)
     fn resolve_candidates(&self, route_spec: &str) -> (Vec<String>, u32) {
@@ -296,7 +242,7 @@ impl ModelRouter {
     }
 
     /// Execute a request through a route with circuit breakers, concurrency semaphores,
-    /// retries, automatic failover, timeouts, and budget guards.
+    /// retries, automatic failover, and timeouts.
     pub async fn execute(
         &self,
         mission_id: &str,
@@ -304,19 +250,12 @@ impl ModelRouter {
         route_spec: &str,
         mut req: BackendRequest,
         timeout_secs: u64,
-        budget: Option<&BudgetGuard>,
     ) -> Result<BackendResponse> {
         if req.cancel.is_cancelled() {
             return Err(LegatusError::Cancelled(format!(
                 "agent '{}' cancelled before dispatch",
                 req.agent_name
             )));
-        }
-        if let Some(b) = budget {
-            b.check()?;
-            if req.max_budget_usd.is_none() {
-                req.max_budget_usd = b.remaining();
-            }
         }
 
         let (mut candidates, max_retries) = self.resolve_candidates(route_spec);
@@ -376,9 +315,6 @@ impl ModelRouter {
                         "agent '{}' cancelled before dispatch",
                         req.agent_name
                     )));
-                }
-                if let Some(b) = budget {
-                    b.check()?;
                 }
 
                 // Acquire global + per-provider concurrency permits, respecting cancellation.
@@ -444,9 +380,6 @@ impl ModelRouter {
                 match outcome {
                     Ok(resp) => {
                         probe.record_success();
-                        if let Some(b) = budget {
-                            let _ = b.record(resp.usage.cost_usd);
-                        }
                         return Ok(resp);
                     }
                     Err(LegatusError::Cancelled(c)) => {

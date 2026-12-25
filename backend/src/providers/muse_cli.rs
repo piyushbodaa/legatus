@@ -90,7 +90,6 @@ pub fn parse_muse_jsonl_line(line: &str) -> Option<CliEvent> {
                 input_tokens: sum("input_tokens"),
                 output_tokens: sum("output_tokens"),
                 cached_tokens: sum("cached_tokens"),
-                cost_usd: 0.0,
                 num_turns: payload.get("calls").and_then(Value::as_u64).unwrap_or(1) as u32,
             }));
         }

@@ -1,5 +1,5 @@
 use clap::Parser;
-use legatus::cli::{Cli, Command, run_cli, why};
+use legatus::cli::{Cli, run_cli, why};
 use std::process::ExitCode;
 use tracing_subscriber::{EnvFilter, fmt};
 
@@ -21,8 +21,7 @@ async fn main() -> ExitCode {
 /// say what went wrong, so they write none unless there is a file or `RUST_LOG`.
 fn keep_log(cli: &Cli) {
     let file = std::env::var_os("LEGATUS_LOG").filter(|path| !path.is_empty());
-    let wanted = file.is_some() || matches!(cli.command, Some(Command::Serve { .. }));
-    let usual = if wanted { "warn,legatus=info" } else { "off" };
+    let usual = if file.is_some() { "warn,legatus=info" } else { "off" };
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(usual));
     if let Some(path) = file {
         match std::fs::File::options().create(true).append(true).open(&path) {

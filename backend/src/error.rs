@@ -1,9 +1,3 @@
-use axum::{
-    Json,
-    http::StatusCode,
-    response::{IntoResponse, Response},
-};
-use serde_json::json;
 use thiserror::Error;
 
 pub type Result<T> = std::result::Result<T, LegatusError>;
@@ -28,9 +22,6 @@ pub enum LegatusError {
 
     #[error("no available provider for route '{0}'")]
     NoAvailableProvider(String),
-
-    #[error("budget exceeded: spent ${spent:.4} >= limit ${limit:.4}")]
-    BudgetExceeded { spent: f64, limit: f64 },
 
     #[error("execution timed out after {0}s")]
     Timeout(u64),
@@ -73,38 +64,5 @@ impl LegatusError {
             message: message.into(),
             retryable,
         }
-    }
-}
-
-impl IntoResponse for LegatusError {
-    fn into_response(self) -> Response {
-        let (status, code) = match &self {
-            LegatusError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
-            LegatusError::Validation(_) | LegatusError::InvalidDag(_) => {
-                (StatusCode::BAD_REQUEST, "invalid_request")
-            }
-            LegatusError::BudgetExceeded { .. } => {
-                (StatusCode::PAYMENT_REQUIRED, "budget_exceeded")
-            }
-            LegatusError::NoAvailableProvider(_) => {
-                (StatusCode::SERVICE_UNAVAILABLE, "no_available_provider")
-            }
-            LegatusError::Timeout(_) => (StatusCode::GATEWAY_TIMEOUT, "timeout"),
-            LegatusError::Cancelled(_) => (StatusCode::CONFLICT, "cancelled"),
-            LegatusError::Provider { .. } => (StatusCode::BAD_GATEWAY, "provider_error"),
-            LegatusError::Config(_)
-            | LegatusError::Database(_)
-            | LegatusError::Io(_)
-            | LegatusError::Serialization(_)
-            | LegatusError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
-        };
-
-        let body = Json(json!({
-            "error": {
-                "code": code,
-                "message": self.to_string(),
-            }
-        }));
-        (status, body).into_response()
     }
 }

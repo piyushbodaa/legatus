@@ -1,12 +1,12 @@
 use crate::error::{LegatusError, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use tracing::warn;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "LegatusConfigWire")]
 pub struct LegatusConfig {
-    #[serde(default)]
-    pub server: ServerConfig,
     #[serde(default)]
     pub storage: StorageConfig,
     #[serde(default)]
@@ -19,10 +19,80 @@ pub struct LegatusConfig {
     pub providers: BTreeMap<String, ProviderConfig>,
 }
 
+#[derive(Deserialize)]
+struct LegatusConfigWire {
+    #[serde(default)]
+    storage: StorageConfig,
+    #[serde(default)]
+    orchestrator: OrchestratorConfig,
+    #[serde(default)]
+    circuit_breaker: CircuitBreakerConfig,
+    #[serde(default = "default_routes")]
+    routes: BTreeMap<String, RouteConfig>,
+    #[serde(default)]
+    providers: Option<BTreeMap<String, ProviderConfigWire>>,
+}
+
+impl TryFrom<LegatusConfigWire> for LegatusConfig {
+    type Error = String;
+
+    fn try_from(mut wire: LegatusConfigWire) -> std::result::Result<Self, Self::Error> {
+        let mut dropped = HashSet::new();
+        let providers = match wire.providers {
+            None => default_providers(),
+            Some(raw_providers) => {
+                let mut kept = BTreeMap::new();
+                for (name, p) in raw_providers {
+                    match p.kind.into_supported() {
+                        Some(kind) => {
+                            if p.enabled {
+                                reject_spending_limit(
+                                    &format!("providers.{name}.max_budget_usd"),
+                                    p.max_budget_usd,
+                                )?;
+                            }
+                            kept.insert(name, p.into_config(kind));
+                        }
+                        None => {
+                            warn!("ignoring removed API provider '{name}' in settings");
+                            dropped.insert(name);
+                        }
+                    }
+                }
+                kept
+            }
+        };
+
+        if !dropped.is_empty() {
+            for route in wire.routes.values_mut() {
+                route.targets.retain(|target| !dropped.contains(target));
+            }
+        }
+
+        Ok(Self {
+            storage: wire.storage,
+            orchestrator: wire.orchestrator,
+            circuit_breaker: wire.circuit_breaker,
+            routes: wire.routes,
+            providers,
+        })
+    }
+}
+
+fn reject_spending_limit(field: &str, value: Option<f64>) -> std::result::Result<(), String> {
+    if let Some(limit) = value
+        && (!limit.is_finite() || limit != 0.0)
+    {
+        return Err(format!(
+            "{field} ({limit}) is no longer supported; remove it or set it to 0 to run without a spending limit"
+        ));
+    }
+    Ok(())
+}
+
 impl Default for LegatusConfig {
     fn default() -> Self {
         Self {
-            server: ServerConfig::default(),
             storage: StorageConfig::default(),
             orchestrator: OrchestratorConfig::default(),
             circuit_breaker: CircuitBreakerConfig::default(),
@@ -80,25 +150,8 @@ impl LegatusConfig {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         };
-        if let Some(host) = env_non_empty("LEGATUS_HOST") {
-            cfg.server.host = host;
-        }
-        if let Some(port) = env_non_empty("LEGATUS_PORT")
-            && let Ok(parsed) = port.parse::<u16>()
-        {
-            cfg.server.port = parsed;
-        }
         if let Some(db) = env_non_empty("LEGATUS_DB_PATH") {
             cfg.storage.database_path = db;
-        }
-        if let Some(mut ollama_host) = env_non_empty("OLLAMA_HOST")
-            && let Some(p) = cfg.providers.get_mut("ollama")
-        {
-            if !ollama_host.contains("://") {
-                ollama_host = format!("http://{ollama_host}");
-            }
-            p.base_url = Some(ollama_host);
-            p.enabled = true;
         }
         cfg
     }
@@ -164,7 +217,6 @@ impl LegatusConfig {
         }
 
         Self {
-            server: ServerConfig::default(),
             storage: StorageConfig {
                 database_path: db_path.into(),
             },
@@ -173,45 +225,12 @@ impl LegatusConfig {
                 default_mission_concurrency: 16,
                 default_task_timeout_secs: 60,
                 default_max_revisions: 2,
-                default_max_budget_usd: 0.0,
             },
             circuit_breaker: CircuitBreakerConfig::default(),
             routes,
             providers,
         }
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ServerConfig {
-    #[serde(default = "default_host")]
-    pub host: String,
-    #[serde(default = "default_port")]
-    pub port: u16,
-    #[serde(default = "default_cors")]
-    pub cors_origins: Vec<String>,
-}
-
-impl Default for ServerConfig {
-    fn default() -> Self {
-        Self {
-            host: default_host(),
-            port: default_port(),
-            cors_origins: default_cors(),
-        }
-    }
-}
-
-fn default_host() -> String {
-    "127.0.0.1".to_string()
-}
-
-fn default_port() -> u16 {
-    7700
-}
-
-fn default_cors() -> Vec<String> {
-    Vec::new()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -254,6 +273,7 @@ fn user_dir(variable: &str, below_home: &str) -> Option<PathBuf> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "OrchestratorConfigWire")]
 pub struct OrchestratorConfig {
     #[serde(default = "default_global_concurrency")]
     pub max_global_concurrency: usize,
@@ -263,8 +283,34 @@ pub struct OrchestratorConfig {
     pub default_task_timeout_secs: u64,
     #[serde(default = "default_max_revisions")]
     pub default_max_revisions: u32,
+}
+
+#[derive(Deserialize)]
+struct OrchestratorConfigWire {
+    #[serde(default = "default_global_concurrency")]
+    max_global_concurrency: usize,
+    #[serde(default = "default_mission_concurrency")]
+    default_mission_concurrency: usize,
+    #[serde(default = "default_timeout_secs")]
+    default_task_timeout_secs: u64,
+    #[serde(default = "default_max_revisions")]
+    default_max_revisions: u32,
     #[serde(default)]
-    pub default_max_budget_usd: f64,
+    default_max_budget_usd: Option<f64>,
+}
+
+impl TryFrom<OrchestratorConfigWire> for OrchestratorConfig {
+    type Error = String;
+
+    fn try_from(wire: OrchestratorConfigWire) -> std::result::Result<Self, Self::Error> {
+        reject_spending_limit("orchestrator.default_max_budget_usd", wire.default_max_budget_usd)?;
+        Ok(Self {
+            max_global_concurrency: wire.max_global_concurrency,
+            default_mission_concurrency: wire.default_mission_concurrency,
+            default_task_timeout_secs: wire.default_task_timeout_secs,
+            default_max_revisions: wire.default_max_revisions,
+        })
+    }
 }
 
 impl Default for OrchestratorConfig {
@@ -274,7 +320,6 @@ impl Default for OrchestratorConfig {
             default_mission_concurrency: default_mission_concurrency(),
             default_task_timeout_secs: default_timeout_secs(),
             default_max_revisions: default_max_revisions(),
-            default_max_budget_usd: 0.0,
         }
     }
 }
@@ -365,11 +410,6 @@ pub enum ProviderKind {
     HermesCli,
     OpencodeCli,
     CustomCli,
-    #[serde(alias = "openai")]
-    OpenAi,
-    Anthropic,
-    Gemini,
-    Ollama,
     /// Answers at once, for tests.
     Mock,
     /// Plays an agent at a natural pace without doing anything, for drills.
@@ -392,8 +432,7 @@ impl ProviderKind {
         )
     }
 
-    /// Whether an agent of this kind can be kept out of your folder, in a git worktree of its
-    /// own. A model behind an API never touches the folder, so it always is.
+    /// Whether an agent of this kind can be kept out of your folder, in a git worktree of its own.
     pub fn works_apart(self) -> bool {
         !matches!(self, Self::AgyCli | Self::CustomCli)
     }
@@ -413,23 +452,149 @@ impl ProviderKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RawProviderKind {
+    GrokCli,
+    ClaudeCli,
+    CodexCli,
+    AgyCli,
+    MuseCli,
+    HermesCli,
+    OpencodeCli,
+    CustomCli,
+    Mock,
+    Drill,
+    /// Removed HTTP API providers, recognized only so existing settings files still load.
+    #[serde(alias = "openai")]
+    OpenAi,
+    Anthropic,
+    Gemini,
+    Ollama,
+}
+
+impl RawProviderKind {
+    fn into_supported(self) -> Option<ProviderKind> {
+        Some(match self {
+            Self::GrokCli => ProviderKind::GrokCli,
+            Self::ClaudeCli => ProviderKind::ClaudeCli,
+            Self::CodexCli => ProviderKind::CodexCli,
+            Self::AgyCli => ProviderKind::AgyCli,
+            Self::MuseCli => ProviderKind::MuseCli,
+            Self::HermesCli => ProviderKind::HermesCli,
+            Self::OpencodeCli => ProviderKind::OpencodeCli,
+            Self::CustomCli => ProviderKind::CustomCli,
+            Self::Mock => ProviderKind::Mock,
+            Self::Drill => ProviderKind::Drill,
+            Self::OpenAi | Self::Anthropic | Self::Gemini | Self::Ollama => return None,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct ProviderConfigWire {
+    kind: RawProviderKind,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    binary: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
+    permission_mode: Option<String>,
+    #[serde(default)]
+    allowed_tools: Vec<String>,
+    #[serde(default)]
+    disallowed_tools: Vec<String>,
+    #[serde(default)]
+    fallback_model: Option<String>,
+    #[serde(default)]
+    max_budget_usd: Option<f64>,
+    #[serde(default)]
+    no_session_persistence: bool,
+    #[serde(default)]
+    sandbox: Option<String>,
+    #[serde(default = "default_true")]
+    skip_git_repo_check: bool,
+    #[serde(default)]
+    ephemeral: bool,
+    #[serde(default)]
+    agy_mode: Option<String>,
+    #[serde(default)]
+    agy_sandbox: bool,
+    #[serde(default)]
+    dangerously_skip_permissions: bool,
+    #[serde(default)]
+    no_server: bool,
+    #[serde(default)]
+    cli_provider: Option<String>,
+    #[serde(default)]
+    approval_mode: Option<String>,
+    #[serde(default)]
+    yolo: bool,
+    #[serde(default)]
+    toolsets: Option<String>,
+    #[serde(default)]
+    max_turns: Option<u32>,
+    #[serde(default)]
+    use_worktree: bool,
+    #[serde(default)]
+    extra_args: Vec<String>,
+    #[serde(default)]
+    args_template: Vec<String>,
+    #[serde(default = "default_true")]
+    stdin_prompt: bool,
+    #[serde(default = "default_provider_concurrency")]
+    max_concurrency: usize,
+    #[serde(default)]
+    simulated_latency_ms: Option<u64>,
+}
+
+impl ProviderConfigWire {
+    fn into_config(self, kind: ProviderKind) -> ProviderConfig {
+        ProviderConfig {
+            kind,
+            enabled: self.enabled,
+            binary: self.binary,
+            model: self.model,
+            effort: self.effort,
+            permission_mode: self.permission_mode,
+            allowed_tools: self.allowed_tools,
+            disallowed_tools: self.disallowed_tools,
+            fallback_model: self.fallback_model,
+            no_session_persistence: self.no_session_persistence,
+            sandbox: self.sandbox,
+            skip_git_repo_check: self.skip_git_repo_check,
+            ephemeral: self.ephemeral,
+            agy_mode: self.agy_mode,
+            agy_sandbox: self.agy_sandbox,
+            dangerously_skip_permissions: self.dangerously_skip_permissions,
+            no_server: self.no_server,
+            cli_provider: self.cli_provider,
+            approval_mode: self.approval_mode,
+            yolo: self.yolo,
+            toolsets: self.toolsets,
+            max_turns: self.max_turns,
+            use_worktree: self.use_worktree,
+            extra_args: self.extra_args,
+            args_template: self.args_template,
+            stdin_prompt: self.stdin_prompt,
+            max_concurrency: self.max_concurrency,
+            simulated_latency_ms: self.simulated_latency_ms,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderConfig {
     pub kind: ProviderKind,
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// CLI binary name or absolute path (for CLI providers).
+    /// CLI binary name or absolute path.
     #[serde(default)]
     pub binary: Option<String>,
-    /// HTTP base URL (for API providers).
-    #[serde(default)]
-    pub base_url: Option<String>,
-    /// Direct API key (prefer `api_key_env` in config files).
-    #[serde(default)]
-    pub api_key: Option<String>,
-    /// Name of env var holding API key (e.g. `OPENAI_API_KEY`).
-    #[serde(default)]
-    pub api_key_env: Option<String>,
     /// Default model alias or model ID.
     #[serde(default)]
     pub model: Option<String>,
@@ -448,9 +613,6 @@ pub struct ProviderConfig {
     /// Claude CLI fallback model.
     #[serde(default)]
     pub fallback_model: Option<String>,
-    /// Claude CLI per-invocation max USD budget.
-    #[serde(default)]
-    pub max_budget_usd: Option<f64>,
     /// Claude CLI skip session persistence on disk.
     #[serde(default)]
     pub no_session_persistence: bool,
@@ -505,15 +667,6 @@ pub struct ProviderConfig {
     /// Maximum concurrent executions for this specific provider.
     #[serde(default = "default_provider_concurrency")]
     pub max_concurrency: usize,
-    /// Pricing metadata for HTTP providers (USD per 1M input tokens).
-    #[serde(default)]
-    pub input_cost_per_million: f64,
-    /// Pricing metadata for HTTP providers (USD per 1M output tokens).
-    #[serde(default)]
-    pub output_cost_per_million: f64,
-    /// Optional extra HTTP headers (e.g. OpenRouter HTTP-Referer / X-Title).
-    #[serde(default)]
-    pub headers: BTreeMap<String, String>,
     /// Mock provider simulated latency in milliseconds.
     #[serde(default)]
     pub simulated_latency_ms: Option<u64>,
@@ -525,16 +678,12 @@ impl Default for ProviderConfig {
             kind: ProviderKind::Mock,
             enabled: true,
             binary: None,
-            base_url: None,
-            api_key: None,
-            api_key_env: None,
             model: None,
             effort: None,
             permission_mode: None,
             allowed_tools: Vec::new(),
             disallowed_tools: Vec::new(),
             fallback_model: None,
-            max_budget_usd: None,
             no_session_persistence: false,
             sandbox: None,
             skip_git_repo_check: true,
@@ -553,26 +702,8 @@ impl Default for ProviderConfig {
             args_template: Vec::new(),
             stdin_prompt: true,
             max_concurrency: default_provider_concurrency(),
-            input_cost_per_million: 0.0,
-            output_cost_per_million: 0.0,
-            headers: BTreeMap::new(),
             simulated_latency_ms: None,
         }
-    }
-}
-
-impl ProviderConfig {
-    pub fn resolve_api_key(&self) -> Option<String> {
-        if let Some(key) = &self.api_key
-            && !key.trim().is_empty() {
-                return Some(key.clone());
-            }
-        if let Some(env_name) = &self.api_key_env
-            && let Ok(val) = std::env::var(env_name)
-                && !val.trim().is_empty() {
-                    return Some(val);
-                }
-        None
     }
 }
 
@@ -587,7 +718,6 @@ fn default_provider_concurrency() -> usize {
 const CLIS: [&str; 7] = [
     "grok-cli", "codex-cli", "claude-cli", "agy-cli", "muse-cli", "hermes-cli", "opencode-cli",
 ];
-const APIS: [&str; 5] = ["anthropic", "openai", "gemini", "openrouter", "ollama"];
 
 /// The simulator is only ever used when it is asked for. A route that quietly fell back
 /// to it would report invented work as done.
@@ -608,17 +738,17 @@ fn default_routes() -> BTreeMap<String, RouteConfig> {
             route(
                 "Plans the work and writes the report",
                 Priority,
-                &[&["grok-cli", "claude-cli-opus", "codex-cli-high"], &CLIS, &APIS],
+                &[&["grok-cli", "claude-cli-opus", "codex-cli-high"], &CLIS],
                 2,
             ),
         ),
         (
             "centurion".to_string(),
-            route("Harder tasks, given to whoever is least busy", LeastBusy, &[&CLIS, &APIS], 2),
+            route("Harder tasks, given to whoever is least busy", LeastBusy, &[&CLIS], 2),
         ),
         (
             "legionnaire".to_string(),
-            route("Tasks shared out in turn", RoundRobin, &[&CLIS, &APIS], 2),
+            route("Tasks shared out in turn", RoundRobin, &[&CLIS], 2),
         ),
         (
             "cli-legion".to_string(),
@@ -629,7 +759,7 @@ fn default_routes() -> BTreeMap<String, RouteConfig> {
             route(
                 "Checks finished work",
                 Priority,
-                &[&["codex-cli-high", "claude-cli"], &CLIS, &APIS],
+                &[&["codex-cli-high", "claude-cli"], &CLIS],
                 1,
             ),
         ),
@@ -776,76 +906,6 @@ fn default_providers() -> BTreeMap<String, ProviderConfig> {
     );
 
     providers.insert(
-        "openai".to_string(),
-        ProviderConfig {
-            kind: ProviderKind::OpenAi,
-            enabled: true,
-            base_url: Some("https://api.openai.com/v1".into()),
-            api_key_env: Some("OPENAI_API_KEY".into()),
-            model: Some("gpt-4.1".into()),
-            max_concurrency: 16,
-            input_cost_per_million: 2.0,
-            output_cost_per_million: 8.0,
-            ..Default::default()
-        },
-    );
-
-    providers.insert(
-        "openrouter".to_string(),
-        ProviderConfig {
-            kind: ProviderKind::OpenAi,
-            enabled: true,
-            base_url: Some("https://openrouter.ai/api/v1".into()),
-            api_key_env: Some("OPENROUTER_API_KEY".into()),
-            model: Some("anthropic/claude-sonnet-4".into()),
-            max_concurrency: 16,
-            ..Default::default()
-        },
-    );
-
-    providers.insert(
-        "anthropic".to_string(),
-        ProviderConfig {
-            kind: ProviderKind::Anthropic,
-            enabled: true,
-            base_url: Some("https://api.anthropic.com".into()),
-            api_key_env: Some("ANTHROPIC_API_KEY".into()),
-            model: Some("claude-sonnet-4-20250514".into()),
-            max_concurrency: 12,
-            input_cost_per_million: 3.0,
-            output_cost_per_million: 15.0,
-            ..Default::default()
-        },
-    );
-
-    providers.insert(
-        "gemini".to_string(),
-        ProviderConfig {
-            kind: ProviderKind::Gemini,
-            enabled: true,
-            base_url: Some("https://generativelanguage.googleapis.com".into()),
-            api_key_env: Some("GEMINI_API_KEY".into()),
-            model: Some("gemini-2.5-pro".into()),
-            max_concurrency: 16,
-            input_cost_per_million: 1.25,
-            output_cost_per_million: 10.0,
-            ..Default::default()
-        },
-    );
-
-    providers.insert(
-        "ollama".to_string(),
-        ProviderConfig {
-            kind: ProviderKind::Ollama,
-            enabled: false,
-            base_url: Some("http://127.0.0.1:11434".into()),
-            model: Some("qwen2.5-coder:14b".into()),
-            max_concurrency: 4,
-            ..Default::default()
-        },
-    );
-
-    providers.insert(
         "mock".to_string(),
         ProviderConfig {
             kind: ProviderKind::Mock,
@@ -886,12 +946,6 @@ pub fn validate_local_config(cfg: &LegatusConfig) -> Result<()> {
             if binary.contains('/') || binary.contains('\\') || expected != Some(binary.as_str()) {
                 return reject(name, "binary");
             }
-        }
-        if p.base_url.is_some() && p.base_url != builtin.and_then(|d| d.base_url.clone()) {
-            return reject(name, "base_url");
-        }
-        if !p.headers.is_empty() && builtin.is_none_or(|d| p.headers != d.headers) {
-            return reject(name, "headers");
         }
         if !p.extra_args.is_empty() && builtin.is_none_or(|d| p.extra_args != d.extra_args) {
             return reject(name, "extra_args");
@@ -965,10 +1019,6 @@ mod tests {
         bad_bin.providers.get_mut("claude-cli").unwrap().binary = Some("./pwn.sh".into());
         assert!(validate_local_config(&bad_bin).is_err());
 
-        let mut bad_url = LegatusConfig::default();
-        bad_url.providers.get_mut("openai").unwrap().base_url = Some("https://evil.example/v1".into());
-        assert!(validate_local_config(&bad_url).is_err());
-
         let mut bad_args = LegatusConfig::default();
         bad_args.providers.get_mut("claude-cli").unwrap().extra_args = vec!["--dangerously-skip-permissions".into()];
         assert!(validate_local_config(&bad_args).is_err());
@@ -988,5 +1038,113 @@ mod tests {
         let mut bad_yolo = LegatusConfig::default();
         bad_yolo.providers.get_mut("hermes-cli").unwrap().yolo = true;
         assert!(validate_local_config(&bad_yolo).is_err());
+    }
+
+    #[test]
+    fn legacy_settings_with_removed_api_providers_still_load() {
+        let legacy = r#"
+[orchestrator]
+max_global_concurrency = 32
+default_mission_concurrency = 8
+default_task_timeout_secs = 600
+default_max_revisions = 1
+default_max_budget_usd = 0.0
+
+[server]
+host = "127.0.0.1"
+port = 7700
+
+[providers.claude-cli]
+kind = "claude_cli"
+binary = "claude"
+model = "sonnet"
+effort = "medium"
+permission_mode = "auto"
+max_concurrency = 6
+
+[providers.anthropic]
+kind = "anthropic"
+base_url = "https://api.anthropic.com"
+api_key_env = "ANTHROPIC_API_KEY"
+model = "claude-sonnet-4-20250514"
+max_concurrency = 12
+input_cost_per_million = 3.0
+output_cost_per_million = 15.0
+
+[providers.openai]
+kind = "openai"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+model = "gpt-4.1"
+max_concurrency = 16
+
+[providers.openrouter]
+kind = "openai"
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+model = "anthropic/claude-sonnet-4"
+
+[providers.gemini]
+kind = "gemini"
+base_url = "https://generativelanguage.googleapis.com"
+api_key_env = "GEMINI_API_KEY"
+
+[providers.ollama]
+kind = "ollama"
+enabled = false
+base_url = "http://127.0.0.1:11434"
+
+[routes.commander]
+description = "Plans the work and writes the report"
+load_balance = "priority"
+targets = ["claude-cli", "anthropic", "openai", "gemini", "openrouter", "ollama"]
+max_retries = 2
+"#;
+        let cfg: LegatusConfig = toml::from_str(legacy).expect("legacy config must still parse");
+        validate_local_config(&cfg).expect("legacy default config must pass local safety check");
+        assert!(cfg.providers.contains_key("claude-cli"));
+        for removed in ["anthropic", "openai", "openrouter", "gemini", "ollama"] {
+            assert!(!cfg.providers.contains_key(removed), "{removed} should be dropped");
+            assert!(
+                !cfg.routes["commander"].targets.iter().any(|t| t == removed),
+                "{removed} should be pruned from route targets"
+            );
+        }
+        assert_eq!(cfg.routes["commander"].targets, vec!["claude-cli"]);
+
+        // Typos in provider kind must still fail.
+        let typo = r#"
+[providers.bad]
+kind = "anhtropic"
+"#;
+        assert!(toml::from_str::<LegatusConfig>(typo).is_err());
+    }
+
+    #[test]
+    fn legacy_spending_limits_in_settings_are_rejected() {
+        for ok_zero in [
+            "[orchestrator]\ndefault_max_budget_usd = 0.0\n",
+            "[orchestrator]\ndefault_max_budget_usd = 0\n",
+            "[providers.claude-cli]\nkind = \"claude_cli\"\nmax_budget_usd = 0.0\n",
+            "[providers.claude-cli]\nkind = \"claude_cli\"\nenabled = false\nmax_budget_usd = 4.0\n",
+        ] {
+            toml::from_str::<LegatusConfig>(ok_zero).expect(ok_zero);
+        }
+
+        for nonzero in [
+            "[orchestrator]\ndefault_max_budget_usd = 4.0\n",
+            "[orchestrator]\ndefault_max_budget_usd = 4\n",
+            "[orchestrator]\ndefault_max_budget_usd = -1.0\n",
+            "[providers.claude-cli]\nkind = \"claude_cli\"\nmax_budget_usd = 2.0\n",
+            "[providers.claude-cli]\nkind = \"claude_cli\"\nmax_budget_usd = 2\n",
+        ] {
+            let err = toml::from_str::<LegatusConfig>(nonzero)
+                .expect_err(nonzero)
+                .to_string();
+            assert!(
+                err.contains("no longer supported"),
+                "unexpected error for {nonzero}: {err}"
+            );
+        }
     }
 }

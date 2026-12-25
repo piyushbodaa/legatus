@@ -231,7 +231,6 @@ impl ModelBackend for MockBackend {
                 input_tokens,
                 output_tokens,
                 cached_tokens: 0,
-                cost_usd: 0.0002,
                 num_turns: 1,
             },
             duration_ms: start.elapsed().as_millis() as u64,

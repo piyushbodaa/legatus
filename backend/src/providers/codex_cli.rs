@@ -48,7 +48,6 @@ pub fn parse_codex_jsonl_line(line: &str) -> Option<CliEvent> {
                 input_tokens: used("input_tokens"),
                 output_tokens: used("output_tokens"),
                 cached_tokens: used("cached_input_tokens"),
-                cost_usd: 0.0,
                 num_turns: 1,
             }));
         }

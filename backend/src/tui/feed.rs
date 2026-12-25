@@ -406,5 +406,23 @@ mod tests {
         let wrong = |plan: &str| read(plan).unwrap_err().to_string();
         assert!(wrong(r#"[{"key": "a"}]"#).contains("missing field `title`"));
         assert!(wrong(r#"{"tasks": []}"#).contains("missing field `objective`"));
+
+        // Legacy plan files with non-zero spending limits must fail closed instead of running uncapped.
+        for capped in [
+            format!(r#"{{"objective": "Ship it", "max_budget_usd": 4, "tasks": [{task}]}}"#),
+            format!(r#"{{"objective": "Ship it", "max_budget_usd": 4.0, "tasks": [{task}]}}"#),
+            format!(r#"{{"objective": "Ship it", "max_budget_usd": -2.0, "tasks": [{task}]}}"#),
+        ] {
+            let err = wrong(&capped);
+            assert!(err.contains("max_budget_usd") && err.contains("no longer supported"), "{err}");
+        }
+        // Zero or null meant "no limit" and remains accepted.
+        for uncapped in [
+            format!(r#"{{"objective": "Ship it", "max_budget_usd": 0, "tasks": [{task}]}}"#),
+            format!(r#"{{"objective": "Ship it", "max_budget_usd": 0.0, "tasks": [{task}]}}"#),
+            format!(r#"{{"objective": "Ship it", "max_budget_usd": null, "tasks": [{task}]}}"#),
+        ] {
+            read(&uncapped).expect(&uncapped);
+        }
     }
 }

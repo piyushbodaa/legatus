@@ -14,7 +14,7 @@ use crate::models::{
     TaskNode, Topology, UsageStats,
 };
 use crate::providers::ProviderRegistry;
-use crate::router::{BudgetGuard, ModelRouter};
+use crate::router::ModelRouter;
 use crate::store::Store;
 use chrono::Utc;
 use dag::DagRunContext;
@@ -29,8 +29,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 use uuid::Uuid;
 
-/// Core Legatus Orchestrator Engine coordinating missions, model routing,
-/// CLI/API agent pools, shared blackboard state, persistence, and live cancellation.
+/// Core Legatus Orchestrator Engine coordinating missions, agent routing,
+/// CLI agent pools, shared blackboard state, persistence, and live cancellation.
 #[derive(Clone)]
 pub struct OrchestratorEngine {
     pub config: Arc<LegatusConfig>,
@@ -108,9 +108,6 @@ impl OrchestratorEngine {
         let max_revisions = req
             .max_revisions
             .unwrap_or(self.config.orchestrator.default_max_revisions);
-        let max_budget_usd = req
-            .max_budget_usd
-            .unwrap_or(self.config.orchestrator.default_max_budget_usd);
         let timeout_secs = req
             .task_timeout_secs
             .unwrap_or(self.config.orchestrator.default_task_timeout_secs);
@@ -128,7 +125,6 @@ impl OrchestratorEngine {
             max_concurrency,
             enable_critic: req.enable_critic,
             max_revisions,
-            max_budget_usd,
             final_output: None,
             error: None,
             usage: UsageStats::default(),
@@ -212,7 +208,6 @@ impl OrchestratorEngine {
                 events: engine.events.clone(),
                 blackboard: engine.blackboard.clone(),
                 router: engine.router.clone(),
-                budget: BudgetGuard::new(mission_clone.max_budget_usd),
                 timeout_secs,
                 allow_dynamic_spawning: req_clone.allow_dynamic_spawning,
                 max_dynamic_tasks: req_clone.max_dynamic_tasks.unwrap_or(8),

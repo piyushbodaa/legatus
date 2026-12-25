@@ -79,7 +79,6 @@ pub fn parse_opencode_line(line: &str) -> Option<CliEvent> {
                 input_tokens: used("/tokens/input"),
                 output_tokens: used("/tokens/output") + used("/tokens/reasoning"),
                 cached_tokens: used("/tokens/cache/read"),
-                cost_usd: part.get("cost").and_then(Value::as_f64).unwrap_or(0.0),
                 num_turns: 1,
             }));
         }

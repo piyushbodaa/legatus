@@ -58,7 +58,6 @@ pub async fn run_legion(
         json_schema: Some(prompts::planner_json_schema()),
         max_tokens: Some(4096),
         temperature: Some(0.2),
-        max_budget_usd: None,
         stream_sink: Some(dag::make_stream_sink(
             ctx.events.clone(),
             mission.id.clone(),
@@ -76,7 +75,6 @@ pub async fn run_legion(
             &mission.commander_route,
             plan_req,
             ctx.timeout_secs,
-            Some(&ctx.budget),
         )
         .await?;
 
@@ -270,7 +268,6 @@ pub async fn synthesize_mission(
         json_schema: None,
         max_tokens: Some(4096),
         temperature: Some(0.3),
-        max_budget_usd: None,
         stream_sink: Some(dag::make_stream_sink(
             ctx.events.clone(),
             mission.id.clone(),
@@ -288,7 +285,6 @@ pub async fn synthesize_mission(
             &mission.commander_route,
             synth_req,
             ctx.timeout_secs,
-            Some(&ctx.budget),
         )
         .await?;
 

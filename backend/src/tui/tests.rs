@@ -366,18 +366,18 @@ async fn commands_can_be_found_and_used() {
     let mut stage = Stage::open(0);
     stage.until("camp is read", |app| app.camp_read).await;
     stage.control('c');
-    stage.write("/bud");
-    assert_eq!(stage.app.menu().unwrap().items[0].0, "/budget");
-    // It needs an amount, so choosing it does not run it yet.
+    stage.write("/form");
+    assert_eq!(stage.app.menu().unwrap().items[0].0, "/formation");
+    // It takes a formation name, so choosing it does not run it yet.
     stage.press(KeyCode::Enter);
-    assert_eq!(stage.app.editor.text(), "/budget ");
-    stage.order("2.50");
-    assert_eq!(stage.app.standing.budget_usd, 2.5);
-    assert!(stage.sees("$2.50"));
+    assert_eq!(stage.app.editor.text(), "/formation ");
+    stage.order("wedge");
+    assert_eq!(stage.app.standing.formation, Formation::Wedge);
+    assert!(stage.sees("Wedge"));
     stage.order("/tribune");
     assert!(stage.app.standing.tribune && stage.sees("tribune"));
-    stage.order("/formation wedge");
-    assert_eq!(stage.app.standing.formation, Formation::Wedge);
+    stage.order("/worktrees");
+    assert!(stage.app.standing.worktrees && stage.sees("worktrees"));
     stage.order("/nonsense");
     assert!(stage.sees("There is no command /nonsense here."));
     // Commands that need a campaign are not offered at camp.
@@ -497,5 +497,46 @@ async fn small_window_with_queue_and_reduced_motion_and_paste_and_idle_work() {
     );
     stage.app.editor.set("line one\nline two\nline three");
     stage.screen(40, 9);
+    stage.engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn saved_legacy_budget_warns_and_requires_confirmation_before_sending() {
+    let mut config = LegatusConfig::drill();
+    for provider in config.providers.values_mut() {
+        provider.simulated_latency_ms = Some(0);
+    }
+    let engine = OrchestratorEngine::new(config).unwrap();
+    engine
+        .store
+        .set_preference(
+            "standing",
+            r#"{"formation":"legion","cohorts":[],"tribune":false,"worktrees":false,"budget_usd":4.0}"#,
+        )
+        .unwrap();
+    let statuses: Vec<_> = engine.router.provider_statuses().into_iter().map(|s| s.status).collect();
+    let army = Arc::new(Army::muster(&engine.config, &statuses));
+    let (tx, rx) = channel();
+    let feed = Feed::start(engine.clone(), army, tx, Handle::current());
+    let mut stage = Stage {
+        app: App::new(feed, PathBuf::from("/work/app"), None, false),
+        rx,
+        engine,
+    };
+
+    assert!(
+        stage.app.notice.as_ref().is_some_and(|(_, msg, _)| msg.contains("$4.00")),
+        "startup notice must warn about dropped legacy spending limit"
+    );
+
+    // First Enter must warn instead of silently running uncapped, keeping the order text.
+    stage.order("Run all tasks");
+    assert!(!stage.app.is_sending(), "first Enter must not dispatch while legacy budget is unacknowledged");
+    assert_eq!(stage.app.editor.text(), "Run all tasks");
+    assert!(stage.sees("Press Enter again to send without one."));
+
+    // Second Enter explicitly confirms sending without a spending limit.
+    stage.press(KeyCode::Enter);
+    stage.until("order is done", is_done).await;
     stage.engine.shutdown().await;
 }

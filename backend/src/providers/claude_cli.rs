@@ -143,7 +143,6 @@ pub fn parse_claude_stream_line(line: &str) -> Option<CliEvent> {
                 input_tokens: used("input_tokens") + used("cache_creation_input_tokens"),
                 output_tokens: used("output_tokens"),
                 cached_tokens: used("cache_read_input_tokens"),
-                cost_usd: val.get("total_cost_usd").and_then(Value::as_f64).unwrap_or(0.0),
                 num_turns: val.get("num_turns").and_then(Value::as_u64).unwrap_or(1) as u32,
             }));
         }
@@ -198,14 +197,6 @@ impl ModelBackend for ClaudeCliBackend {
         }
         if let Some(fallback) = &self.config.fallback_model {
             cmd.arg("--fallback-model").arg(fallback);
-        }
-        let budget = [req.max_budget_usd, self.config.max_budget_usd]
-            .into_iter()
-            .flatten()
-            .filter(|b| b.is_finite() && *b > 0.0)
-            .reduce(f64::min);
-        if let Some(budget) = budget {
-            cmd.arg("--max-budget-usd").arg(format!("{budget:.4}"));
         }
         if self.config.no_session_persistence {
             cmd.arg("--no-session-persistence");
