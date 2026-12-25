@@ -1,10 +1,11 @@
 #!/bin/sh
-# Legatus installer — https://legatus.piyushbodaa.com
+# Legatus installer (Linux x86_64) — https://legatus.piyushbodaa.com
 # Usage: curl -fsSL https://legatus.piyushbodaa.com/install | sh
 set -eu
 
 REPO="piyushbodaa/legatus"
 BIN="legatus"
+TARGET="x86_64-unknown-linux-musl"
 
 # ---- Styling ---------------------------------------------------------------
 
@@ -100,8 +101,6 @@ human_size() {
   }'
 }
 
-# Run a command quietly with a single-line spinner when attached to a TTY.
-# Usage: run_step "Label" log_file cmd [args...]
 run_step() {
   label="$1"
   logfile="$2"
@@ -143,39 +142,13 @@ run_step() {
   return "$rc"
 }
 
-# ---- Platform detection ----------------------------------------------------
-
-detect_platform() {
+check_platform() {
   os=$(uname -s)
   arch=$(uname -m)
-
-  # Prefer native arm64 on Apple Silicon even inside a Rosetta shell.
-  if [ "$os" = "Darwin" ] && [ "$arch" = "x86_64" ]; then
-    if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || printf 0)" = "1" ]; then
-      arch="arm64"
-    fi
-  fi
-
-  case "$os" in
-    Linux)  os_label="linux" ;;
-    Darwin) os_label="macos" ;;
-    *)      os_label="$os" ;;
-  esac
-
+  [ "$os" = "Linux" ] || die "This installer targets Linux x86_64 (found ${os} ${arch})."
   case "$arch" in
-    x86_64 | amd64)  arch_label="x86_64" ;;
-    arm64 | aarch64) arch_label="arm64" ;;
-    *)               arch_label="$arch" ;;
-  esac
-
-  PLATFORM="${os_label}-${arch_label}"
-
-  case "${os_label}:${arch_label}" in
-    linux:x86_64) TARGET="x86_64-unknown-linux-musl" ;;
-    linux:arm64)  TARGET="aarch64-unknown-linux-musl" ;;
-    macos:arm64)  TARGET="aarch64-apple-darwin" ;;
-    macos:x86_64) TARGET="x86_64-apple-darwin" ;;
-    *)            TARGET="" ;;
+    x86_64 | amd64) ;;
+    *) die "This installer targets Linux x86_64 (found ${os} ${arch})." ;;
   esac
 }
 
@@ -185,7 +158,6 @@ choose_install_dir() {
     return
   fi
 
-  # Update in-place when legatus is already installed under $HOME (e.g. ~/.cargo/bin).
   existing=$(command -v "$BIN" 2>/dev/null || true)
   if [ -n "$existing" ]; then
     existing_dir=$(dirname "$existing")
@@ -223,8 +195,6 @@ check_install_dir() {
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum "$1" | awk '{ print $1 }'
-  elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$1" | awk '{ print $1 }'
   elif command -v openssl >/dev/null 2>&1; then
     openssl dgst -sha256 "$1" | awk '{ print $NF }'
   else
@@ -279,7 +249,6 @@ install_binary() {
 }
 
 try_prebuilt() {
-  [ -n "$TARGET" ] || return 1
   command -v tar >/dev/null 2>&1 || return 1
 
   tag=$(resolve_latest_tag) || return 1
@@ -288,36 +257,30 @@ try_prebuilt() {
   archive="$TMPDIR_WORK/$asset"
   sums="$TMPDIR_WORK/checksums.txt"
 
-  run_step "Downloading legatus ${tag} (${PLATFORM})…" "$TMPDIR_WORK/dl.log" \
+  run_step "Downloading legatus ${tag}…" "$TMPDIR_WORK/dl.log" \
     curl -fsSL "${base_url}/${asset}" -o "$archive" || return 1
   run_step "Verifying checksum…" "$TMPDIR_WORK/sum.log" \
     curl -fsSL "${base_url}/checksums.txt" -o "$sums" || return 1
 
   expected=$(awk -v f="$asset" '$2 == f || $2 == "*" f { print $1; exit }' "$sums")
-  if [ -z "$expected" ]; then
-    die "Release checksum for ${asset} was not found."
-  fi
+  [ -n "$expected" ] || die "Release checksum for ${asset} was not found."
 
-  actual=$(sha256_file "$archive") || die "No SHA-256 tool found (need sha256sum, shasum, or openssl) to verify ${asset}."
-  if [ "$actual" != "$expected" ]; then
-    die "Checksum mismatch for ${asset} (expected ${expected}, got ${actual})."
-  fi
+  actual=$(sha256_file "$archive") || die "No SHA-256 tool found (need sha256sum or openssl) to verify ${asset}."
+  [ "$actual" = "$expected" ] || die "Checksum mismatch for ${asset} (expected ${expected}, got ${actual})."
 
   tar -xzf "$archive" -C "$TMPDIR_WORK" || return 1
   [ -f "$TMPDIR_WORK/$BIN" ] || return 1
   chmod 755 "$TMPDIR_WORK/$BIN" || return 1
-
-  # Ensure the downloaded binary actually executes on this system.
   "$TMPDIR_WORK/$BIN" --version >/dev/null 2>&1 || return 1
 
   STAGE_BIN="$TMPDIR_WORK/$BIN"
-  INSTALLED_VIA="$PLATFORM"
+  INSTALLED_VIA="linux-x86_64"
   return 0
 }
 
 build_from_source() {
   if ! command -v cargo >/dev/null 2>&1; then
-    die "No prebuilt binary for ${PLATFORM}, and Rust/Cargo is not installed.\n    Install Rust from https://rustup.rs and re-run."
+    die "No prebuilt release found, and Cargo is not installed.\n    Install Rust from https://rustup.rs and re-run."
   fi
 
   stage="$TMPDIR_WORK/cargo-root"
@@ -326,14 +289,16 @@ build_from_source() {
 
   if [ -n "${LEGATUS_VERSION:-}" ]; then
     tag=$(resolve_latest_tag)
-    run_step "Building legatus ${tag} from source…" "$build_log" \
+    run_step "Building legatus ${tag} for this CPU…" "$build_log" \
+      env RUSTFLAGS="-C target-cpu=native" \
       cargo install --quiet --locked --force --root "$stage" --git "https://github.com/${REPO}" --tag "$tag" || {
         printf '\n' >&2
         tail -n 25 "$build_log" >&2 || true
         die "Build failed."
       }
   else
-    run_step "Building legatus from source…" "$build_log" \
+    run_step "Building legatus for this CPU…" "$build_log" \
+      env RUSTFLAGS="-C target-cpu=native" \
       cargo install --quiet --locked --force --root "$stage" --git "https://github.com/${REPO}" || {
         printf '\n' >&2
         tail -n 25 "$build_log" >&2 || true
@@ -342,10 +307,8 @@ build_from_source() {
   fi
 
   STAGE_BIN="$stage/bin/$BIN"
-  INSTALLED_VIA="${PLATFORM}, built from source"
+  INSTALLED_VIA="linux-x86_64, native build"
 }
-
-# ---- Main ------------------------------------------------------------------
 
 main() {
   command -v curl >/dev/null 2>&1 || die "curl is required to install legatus."
@@ -358,10 +321,10 @@ main() {
     printf '%s' "$check_tag" | grep -Eq '^v[0-9A-Za-z._-]+$' || die "Invalid LEGATUS_VERSION: ${LEGATUS_VERSION}"
   fi
 
-  detect_platform
+  check_platform
   choose_install_dir
   check_install_dir
-  TMPDIR_WORK=$(mktemp -d 2>/dev/null || mktemp -d -t legatus)
+  TMPDIR_WORK=$(mktemp -d)
 
   printf '\n  %b▛▜%b %bLegatus%b\n\n' "$RED" "$RESET" "$BOLD" "$RESET"
 

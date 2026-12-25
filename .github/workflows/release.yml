@@ -23,71 +23,40 @@ permissions:
 
 jobs:
   build:
-    name: Build (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            musl: true
-            cc_env: CC_x86_64_unknown_linux_musl
-            smoke: true
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-            musl: true
-            cc_env: CC_aarch64_unknown_linux_musl
-            smoke: true
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            musl: false
-            smoke: true
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            musl: false
-            smoke: false
+    name: Build (x86_64-unknown-linux-musl)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Install musl toolchain
-        if: matrix.musl
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
-      - name: Build release binary
+      - name: Build static Linux x86_64 binary
         env:
-          MACOSX_DEPLOYMENT_TARGET: '12.0'
-        run: |
-          if [ "${{ matrix.musl }}" = "true" ]; then
-            export "${{ matrix.cc_env }}=musl-gcc"
-            export RUSTFLAGS="-C target-feature=+crt-static"
-          fi
-          cargo build --release --locked --target ${{ matrix.target }}
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          RUSTFLAGS: '-C target-feature=+crt-static'
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl
       - name: Verify binary
         run: |
-          bin="target/${{ matrix.target }}/release/legatus"
+          bin="target/x86_64-unknown-linux-musl/release/legatus"
           file "$bin"
-          if [ "${{ matrix.musl }}" = "true" ]; then
-            file "$bin" | grep -Eq "statically linked|static-pie linked"
-            if ldd "$bin" 2>&1 | grep -Eq "libc\.so|libstdc\+\+\.so"; then
-              echo "ERROR: expected static musl binary with no glibc dependency" >&2
-              ldd "$bin" >&2 || true
-              exit 1
-            fi
+          file "$bin" | grep -Eq "statically linked|static-pie linked"
+          if ldd "$bin" 2>&1 | grep -Eq "libc\.so|libstdc\+\+\.so"; then
+            echo "ERROR: expected static musl binary with no glibc dependency" >&2
+            ldd "$bin" >&2 || true
+            exit 1
           fi
-          if [ "${{ matrix.smoke }}" = "true" ]; then
-            "$bin" --version
-          fi
+          "$bin" --version
       - name: Package tarball
         run: |
           mkdir -p dist
-          tar -C "target/${{ matrix.target }}/release" -czf "dist/legatus-${{ matrix.target }}.tar.gz" legatus
+          tar -C target/x86_64-unknown-linux-musl/release -czf dist/legatus-x86_64-unknown-linux-musl.tar.gz legatus
       - uses: actions/upload-artifact@v4
         with:
-          name: legatus-${{ matrix.target }}
-          path: dist/legatus-${{ matrix.target }}.tar.gz
+          name: legatus-x86_64-unknown-linux-musl
+          path: dist/legatus-x86_64-unknown-linux-musl.tar.gz
 
   publish:
     name: Publish GitHub Release
