@@ -124,6 +124,9 @@ pub struct App {
     pub feed: Feed,
     pub army: Arc<Army>,
     pub standing: Standing,
+    /// Non-zero `budget_usd` read from an older saved `standing` preference. Requires one
+    /// explicit confirmation before sending so old spending limits are never silently dropped.
+    legacy_budget: Option<f64>,
     pub drill: bool,
     pub motion: bool,
 
@@ -190,7 +193,23 @@ impl App {
         let now = Instant::now();
         let army = feed.army.clone();
         let read = |key: &str| feed.engine.store.preference(key).ok().flatten();
-        let standing = read("standing").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let standing_raw = read("standing");
+        let legacy_budget = (!drill)
+            .then_some(standing_raw.as_deref())
+            .flatten()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .and_then(|v| v.get("budget_usd").and_then(serde_json::Value::as_f64))
+            .filter(|limit| !limit.is_finite() || *limit != 0.0);
+        let standing = standing_raw.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let notice = legacy_budget.map(|limit| {
+            (
+                Tone::Warn,
+                format!(
+                    "Your earlier ${limit:.2} spending limit is no longer enforced. Sending an order will run without one."
+                ),
+                now,
+            )
+        });
         let history = read("orders").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         let motion = read("motion").as_deref() != Some("off");
         let mut editor = Editor::default();
@@ -203,6 +222,7 @@ impl App {
         Self {
             army,
             standing,
+            legacy_budget,
             drill,
             motion,
             view: View::Camp,
@@ -229,7 +249,7 @@ impl App {
             folder,
             branch: None,
             versions: HashMap::new(),
-            notice: None,
+            notice,
             sending: None,
             opening: 0,
             open_seq: 0,
@@ -1135,6 +1155,13 @@ impl App {
         if self.army.chosen(&self.standing.cohorts).is_empty() {
             return self.say(Tone::Bad, "No agent CLI was found. Install one first, such as Claude Code or Codex.");
         }
+        if let Some(limit) = self.legacy_budget.take() {
+            self.save_standing();
+            return self.say(
+                Tone::Warn,
+                format!("Your earlier ${limit:.2} spending limit is no longer enforced. Press Enter again to send without one."),
+            );
+        }
         let on_a_board = self.view != View::Camp && self.campaign.as_ref().is_some_and(|c| c.is_board);
         if !on_a_board && !self.standing.can_be_carried_out(&self.army) {
             let why = self.standing.held_back(&self.army).unwrap_or_default();
@@ -1355,6 +1382,14 @@ impl App {
             }
             "march" if argument.is_empty() => self.say(Tone::Warn, "Name the file with the plan, such as /march plan.json"),
             "march" => {
+                if let Some(limit) = self.legacy_budget.take() {
+                    self.save_standing();
+                    self.editor.set(format!("/march {argument}"));
+                    return self.say(
+                        Tone::Warn,
+                        format!("Your earlier ${limit:.2} spending limit is no longer enforced. Press Enter again to march without one."),
+                    );
+                }
                 let file = self.folder.join(argument);
                 self.open_seq += 1;
                 self.reloading = false;

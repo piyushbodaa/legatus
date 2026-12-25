@@ -1094,6 +1094,20 @@ impl Store {
         .ok_or_else(|| LegatusError::NotFound(format!("board '{board_id}'")))
     }
 
+    /// Returns any non-zero legacy `max_budget_usd` stored on a board created before
+    /// spending limits were removed, so callers can fail closed rather than run uncapped.
+    pub fn board_legacy_budget_usd(&self, board_id: &str) -> Result<Option<f64>> {
+        let conn = self.conn.lock();
+        let limit: Option<f64> = conn
+            .query_row(
+                "SELECT max_budget_usd FROM boards WHERE id = ?1",
+                params![board_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(limit.filter(|v| !v.is_finite() || *v != 0.0))
+    }
+
     pub fn list_boards(&self, limit: usize, offset: usize) -> Result<Vec<SwarmBoard>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(

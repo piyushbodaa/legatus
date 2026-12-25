@@ -499,3 +499,44 @@ async fn small_window_with_queue_and_reduced_motion_and_paste_and_idle_work() {
     stage.screen(40, 9);
     stage.engine.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn saved_legacy_budget_warns_and_requires_confirmation_before_sending() {
+    let mut config = LegatusConfig::drill();
+    for provider in config.providers.values_mut() {
+        provider.simulated_latency_ms = Some(0);
+    }
+    let engine = OrchestratorEngine::new(config).unwrap();
+    engine
+        .store
+        .set_preference(
+            "standing",
+            r#"{"formation":"legion","cohorts":[],"tribune":false,"worktrees":false,"budget_usd":4.0}"#,
+        )
+        .unwrap();
+    let statuses: Vec<_> = engine.router.provider_statuses().into_iter().map(|s| s.status).collect();
+    let army = Arc::new(Army::muster(&engine.config, &statuses));
+    let (tx, rx) = channel();
+    let feed = Feed::start(engine.clone(), army, tx, Handle::current());
+    let mut stage = Stage {
+        app: App::new(feed, PathBuf::from("/work/app"), None, false),
+        rx,
+        engine,
+    };
+
+    assert!(
+        stage.app.notice.as_ref().is_some_and(|(_, msg, _)| msg.contains("$4.00")),
+        "startup notice must warn about dropped legacy spending limit"
+    );
+
+    // First Enter must warn instead of silently running uncapped, keeping the order text.
+    stage.order("Run all tasks");
+    assert!(!stage.app.is_sending(), "first Enter must not dispatch while legacy budget is unacknowledged");
+    assert_eq!(stage.app.editor.text(), "Run all tasks");
+    assert!(stage.sees("Press Enter again to send without one."));
+
+    // Second Enter explicitly confirms sending without a spending limit.
+    stage.press(KeyCode::Enter);
+    stage.until("order is done", is_done).await;
+    stage.engine.shutdown().await;
+}

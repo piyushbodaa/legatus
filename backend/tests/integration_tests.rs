@@ -948,3 +948,188 @@ async fn council_inherits_mission_worktree_setting() {
         "Council seats must inherit mission use_worktree instead of overriding it with Some(false)"
     );
 }
+
+#[tokio::test]
+async fn legacy_settings_file_with_removed_api_providers_loads_and_runs_cli_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("legatus.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+[storage]
+database_path = ":memory:"
+
+[orchestrator]
+default_max_budget_usd = 0.0
+
+[server]
+host = "127.0.0.1"
+port = 7700
+
+[providers.anthropic]
+kind = "anthropic"
+base_url = "https://api.anthropic.com"
+api_key_env = "ANTHROPIC_API_KEY"
+
+[providers.openai]
+kind = "openai"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+
+[providers.mock]
+kind = "mock"
+model = "legatus-sim-v1"
+simulated_latency_ms = 5
+
+[routes.commander]
+load_balance = "priority"
+targets = ["anthropic", "openai", "mock"]
+
+[routes.legionnaire]
+load_balance = "round_robin"
+targets = ["openai", "mock"]
+
+[routes.critic]
+load_balance = "priority"
+targets = ["anthropic", "mock"]
+"#,
+    )
+    .unwrap();
+
+    let cfg = LegatusConfig::load(Some(&cfg_path)).expect("legacy config file must load");
+    let engine = OrchestratorEngine::new(cfg).expect("engine init");
+    let mut req = base_request("Verify legacy config runs", Topology::Dag);
+    req.tasks = vec![TaskNodeSpec {
+        key: "step".into(),
+        title: "Step".into(),
+        description: "Run step".into(),
+        role: "legionnaire".into(),
+        route: "legionnaire".into(),
+        model_override: None,
+        depends_on: vec![],
+        verification_criteria: None,
+        system_prompt: None,
+        working_dir: None,
+        use_worktree: None,
+        priority: 1,
+    }];
+    let detail = engine.run_mission_blocking(req).await.unwrap();
+    assert_eq!(detail.mission.status, MissionStatus::Completed);
+    assert_eq!(detail.tasks[0].assigned_provider.as_deref(), Some("mock"));
+}
+
+#[tokio::test]
+async fn legacy_budgeted_mission_replay_and_board_post_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legatus.db");
+    let engine = OrchestratorEngine::new(LegatusConfig::mock_only(db_path.display().to_string()))
+        .expect("engine init");
+
+    // 1. Persisted mission whose config_json carried a legacy $4 spending limit.
+    let detail = engine
+        .run_mission_blocking(base_request("Earlier budgeted mission", Topology::Swarm))
+        .await
+        .unwrap();
+    let mission_id = detail.mission.id.clone();
+
+    // 2. Persisted board whose SQLite row carried a legacy $4 spending limit.
+    let board = engine
+        .boards
+        .create_board(CreateBoardRequest {
+            name: "Budgeted Board".into(),
+            department: "EPD".into(),
+            goal: "Test".into(),
+            working_dir: None,
+            max_concurrency: Some(2),
+            max_messages: Some(20),
+            max_hops: Some(2),
+            agents: vec![EnlistAgentRequest {
+                handle: "worker".into(),
+                role: "engineer".into(),
+                department: None,
+                route: "mock".into(),
+                model_override: None,
+                system_prompt: None,
+                working_dir: None,
+                use_worktree: None,
+                initial_brief: None,
+            }],
+            initial_message: None,
+        })
+        .unwrap()
+        .board;
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let mut cfg_val = detail.mission.config_json.clone();
+        cfg_val["max_budget_usd"] = json!(4.0);
+        conn.execute(
+            "UPDATE missions SET max_budget_usd = 4.0, config_json = ?1 WHERE id = ?2",
+            rusqlite::params![cfg_val.to_string(), mission_id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE boards SET max_budget_usd = 4.0 WHERE id = ?1",
+            rusqlite::params![board.id],
+        )
+        .unwrap();
+    }
+
+    // Existing records remain readable.
+    assert_eq!(engine.store.get_mission(&mission_id).unwrap().id, mission_id);
+    assert_eq!(engine.store.get_board(&board.id).unwrap().id, board.id);
+    assert_eq!(engine.store.list_campaigns(10).unwrap().len(), 2);
+
+    // Replaying the budgeted mission fails closed instead of running uncapped.
+    let replay_err = engine.replay_mission(&mission_id).unwrap_err().to_string();
+    assert!(
+        replay_err.contains("max_budget_usd") && replay_err.contains("no longer supported"),
+        "unexpected replay error: {replay_err}"
+    );
+
+    // Waking agents on the budgeted board fails closed instead of running uncapped.
+    let post_err = engine
+        .boards
+        .post_message(&board.id, message("@worker do more work"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        post_err.contains("$4.00") && post_err.contains("no longer supported"),
+        "unexpected board post error: {post_err}"
+    );
+    assert!(engine.store.list_board_messages(&board.id, 0, 10).unwrap().is_empty());
+
+    let enlist_err = engine
+        .boards
+        .enlist_agent(
+            &board.id,
+            EnlistAgentRequest {
+                handle: "second".into(),
+                role: "engineer".into(),
+                department: None,
+                route: "mock".into(),
+                model_override: None,
+                system_prompt: None,
+                working_dir: None,
+                use_worktree: None,
+                initial_brief: Some("start working".into()),
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        enlist_err.contains("$4.00") && enlist_err.contains("no longer supported"),
+        "unexpected board enlist error: {enlist_err}"
+    );
+
+    // JSON CreateBoardRequest with non-zero max_budget_usd also fails closed.
+    let board_json_err = serde_json::from_str::<CreateBoardRequest>(
+        r#"{"name":"Capped","max_budget_usd":4.0}"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        board_json_err.contains("max_budget_usd") && board_json_err.contains("no longer supported"),
+        "unexpected board json error: {board_json_err}"
+    );
+}

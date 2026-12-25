@@ -209,6 +209,7 @@ fn default_legionnaire_route() -> String {
 
 /// Request payload to create and launch a new mission.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "CreateMissionRequestWire")]
 pub struct CreateMissionRequest {
     pub objective: String,
     #[serde(default)]
@@ -266,6 +267,92 @@ pub struct CreateMissionRequest {
     /// Arbitrary metadata tags attached to the mission.
     #[serde(default)]
     pub metadata: HashMap<String, Value>,
+}
+
+#[derive(Deserialize)]
+struct CreateMissionRequestWire {
+    objective: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    topology: Topology,
+    #[serde(default)]
+    working_dir: Option<String>,
+    #[serde(default)]
+    commander_route: Option<String>,
+    #[serde(default)]
+    worker_route: Option<String>,
+    #[serde(default)]
+    critic_route: Option<String>,
+    #[serde(default)]
+    max_concurrency: Option<usize>,
+    #[serde(default)]
+    swarm_size: Option<usize>,
+    #[serde(default)]
+    council_rounds: Option<usize>,
+    #[serde(default)]
+    enable_critic: bool,
+    #[serde(default)]
+    max_revisions: Option<u32>,
+    #[serde(default)]
+    max_budget_usd: Option<f64>,
+    #[serde(default)]
+    task_timeout_secs: Option<u64>,
+    #[serde(default)]
+    use_worktree: Option<bool>,
+    #[serde(default)]
+    allow_dynamic_spawning: bool,
+    #[serde(default)]
+    max_dynamic_tasks: Option<usize>,
+    #[serde(default)]
+    agents: Vec<AgentSpec>,
+    #[serde(default)]
+    tasks: Vec<TaskNodeSpec>,
+    #[serde(default)]
+    initial_blackboard: HashMap<String, Value>,
+    #[serde(default)]
+    metadata: HashMap<String, Value>,
+}
+
+impl TryFrom<CreateMissionRequestWire> for CreateMissionRequest {
+    type Error = String;
+
+    fn try_from(wire: CreateMissionRequestWire) -> Result<Self, Self::Error> {
+        reject_budget_field(wire.max_budget_usd)?;
+        Ok(Self {
+            objective: wire.objective,
+            title: wire.title,
+            topology: wire.topology,
+            working_dir: wire.working_dir,
+            commander_route: wire.commander_route,
+            worker_route: wire.worker_route,
+            critic_route: wire.critic_route,
+            max_concurrency: wire.max_concurrency,
+            swarm_size: wire.swarm_size,
+            council_rounds: wire.council_rounds,
+            enable_critic: wire.enable_critic,
+            max_revisions: wire.max_revisions,
+            task_timeout_secs: wire.task_timeout_secs,
+            use_worktree: wire.use_worktree,
+            allow_dynamic_spawning: wire.allow_dynamic_spawning,
+            max_dynamic_tasks: wire.max_dynamic_tasks,
+            agents: wire.agents,
+            tasks: wire.tasks,
+            initial_blackboard: wire.initial_blackboard,
+            metadata: wire.metadata,
+        })
+    }
+}
+
+fn reject_budget_field(value: Option<f64>) -> Result<(), String> {
+    if let Some(limit) = value
+        && (!limit.is_finite() || limit != 0.0)
+    {
+        return Err(format!(
+            "spending limit `max_budget_usd` ({limit}) is no longer supported; remove it or set it to 0 to run without a spending limit"
+        ));
+    }
+    Ok(())
 }
 
 /// Persisted mission record.
@@ -672,6 +759,7 @@ pub struct EnlistAgentRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "CreateBoardRequestWire")]
 pub struct CreateBoardRequest {
     pub name: String,
     #[serde(default = "default_department")]
@@ -691,6 +779,48 @@ pub struct CreateBoardRequest {
     /// Optional opening message posted to the board immediately after enlisting agents.
     #[serde(default)]
     pub initial_message: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CreateBoardRequestWire {
+    name: String,
+    #[serde(default = "default_department")]
+    department: String,
+    #[serde(default)]
+    goal: String,
+    #[serde(default)]
+    working_dir: Option<String>,
+    #[serde(default)]
+    max_concurrency: Option<usize>,
+    #[serde(default)]
+    max_messages: Option<u64>,
+    #[serde(default)]
+    max_hops: Option<u32>,
+    #[serde(default)]
+    max_budget_usd: Option<f64>,
+    #[serde(default)]
+    agents: Vec<EnlistAgentRequest>,
+    #[serde(default)]
+    initial_message: Option<String>,
+}
+
+impl TryFrom<CreateBoardRequestWire> for CreateBoardRequest {
+    type Error = String;
+
+    fn try_from(wire: CreateBoardRequestWire) -> Result<Self, Self::Error> {
+        reject_budget_field(wire.max_budget_usd)?;
+        Ok(Self {
+            name: wire.name,
+            department: wire.department,
+            goal: wire.goal,
+            working_dir: wire.working_dir,
+            max_concurrency: wire.max_concurrency,
+            max_messages: wire.max_messages,
+            max_hops: wire.max_hops,
+            agents: wire.agents,
+            initial_message: wire.initial_message,
+        })
+    }
 }
 
 fn default_department() -> String {

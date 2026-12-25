@@ -174,6 +174,14 @@ impl BoardEngine {
     ) -> Result<BoardAgent> {
         const MAX_DYNAMIC_BOARD_AGENTS: usize = 32;
         let board = self.store.get_board(board_id)?;
+        if req.initial_brief.as_deref().is_some_and(|b| !b.trim().is_empty())
+            && let Some(limit) = self.store.board_legacy_budget_usd(board_id)?
+        {
+            return Err(LegatusError::Validation(format!(
+                "board '{}' has a saved ${limit:.2} spending limit, which is no longer supported; start a new campaign to continue without a spending limit",
+                board.name
+            )));
+        }
         let handle = normalize_handle(&req.handle)?;
         let existing = self.store.list_board_agents(board_id)?;
         if existing.iter().any(|a| a.handle == handle) {
@@ -314,6 +322,14 @@ impl BoardEngine {
         }
 
         let board = self.store.get_board(board_id)?;
+        if sender_kind != "agent"
+            && let Some(limit) = self.store.board_legacy_budget_usd(board_id)?
+        {
+            return Err(LegatusError::Validation(format!(
+                "board '{}' has a saved ${limit:.2} spending limit, which is no longer supported; start a new campaign to continue without a spending limit",
+                board.name
+            )));
+        }
         let sender_norm = sender.trim().trim_start_matches('@').to_lowercase();
         let mentions = extract_mentions(&content, &sender_norm);
 
