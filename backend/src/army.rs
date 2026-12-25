@@ -109,6 +109,7 @@ impl Cohort {
 
     /// The command that opens a session of this cohort in its own interface.
     pub fn take_over(&self, session: &str) -> Option<(String, Vec<String>)> {
+        let session = crate::providers::cli::valid_session_id(session).ok()?;
         let args: &[&str] = match self.kind {
             ProviderKind::ClaudeCli | ProviderKind::GrokCli | ProviderKind::HermesCli => &["--resume"],
             ProviderKind::CodexCli | ProviderKind::MuseCli => &["resume"],
@@ -116,7 +117,10 @@ impl Cohort {
             ProviderKind::OpencodeCli => &["--session"],
             _ => return None,
         };
-        let binary = self.binary.clone()?;
+        let binary = self
+            .binary
+            .clone()
+            .or_else(|| self.kind.default_binary().map(String::from))?;
         let args = args.iter().copied().chain([session]).map(String::from).collect();
         Some((binary, args))
     }
@@ -159,7 +163,9 @@ impl Army {
                 c.kind == entry.kind && name.strip_prefix(&c.provider).is_some_and(|rest| rest.starts_with('-'))
             });
             if let Some(i) = base {
-                army.cohorts[i].senior.get_or_insert_with(|| name.clone());
+                if ready.get(name.as_str()).copied().unwrap_or(false) {
+                    army.cohorts[i].senior.get_or_insert_with(|| name.clone());
+                }
                 army.by_provider.insert(name.clone(), i);
                 continue;
             }
@@ -181,7 +187,7 @@ impl Army {
                 senior: None,
                 kind: entry.kind,
                 ready: ready.get(name.as_str()).copied().unwrap_or(false),
-                binary: entry.binary.clone(),
+                binary: entry.binary.clone().or_else(|| entry.kind.default_binary().map(String::from)),
                 model: entry.model.clone(),
             });
         }
@@ -200,7 +206,11 @@ impl Army {
             army.by_provider.insert(cohort.provider.clone(), i);
         }
         for (name, entry) in &config.providers {
-            let base = army.cohorts.iter().position(|c| c.kind == entry.kind && name.starts_with(&c.provider));
+            let base = army.cohorts.iter().position(|c| {
+                c.kind == entry.kind
+                    && (name == &c.provider
+                        || name.strip_prefix(&c.provider).is_some_and(|rest| rest.starts_with('-')))
+            });
             if let Some(i) = base {
                 army.by_provider.entry(name.clone()).or_insert(i);
             }
@@ -445,5 +455,25 @@ mod tests {
         assert_eq!(address("@codex fix it", &["claude", "codex"]), "@codex fix it");
         assert_eq!(address("@all report", &["claude"]), "@all report");
         assert_eq!(address("mail bob@codex.com", &["claude"]), "@claude mail bob@codex.com");
+    }
+
+    #[test]
+    fn take_over_uses_default_binary_and_rejects_flag_session() {
+        let mut cohort = Cohort {
+            id: "claude".into(),
+            name: "Claude Code".into(),
+            kind: ProviderKind::ClaudeCli,
+            provider: "claude-cli".into(),
+            senior: Some("claude-cli-opus".into()),
+            binary: None,
+            ready: true,
+            model: None,
+        };
+        let (bin, args) = cohort.take_over("sess_123").expect("default binary fallback");
+        assert_eq!(bin, "claude");
+        assert_eq!(args, vec!["--resume", "sess_123"]);
+        assert!(cohort.take_over("--evil-flag").is_none());
+        cohort.binary = Some("my-claude".into());
+        assert_eq!(cohort.take_over("sess_123").unwrap().0, "my-claude");
     }
 }

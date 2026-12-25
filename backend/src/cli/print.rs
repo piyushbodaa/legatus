@@ -105,7 +105,7 @@ fn span(text: impl Into<String>, color: Color) -> Span<'static> {
 /// A cell of a table, filled up to its width.
 fn cell(text: &str, wide: usize, color: Color) -> Span<'static> {
     let text = fit(text, wide);
-    let pad = " ".repeat(wide - width(&text));
+    let pad = " ".repeat(wide.saturating_sub(width(&text)));
     span(format!("{text}{pad}"), color)
 }
 
@@ -149,11 +149,15 @@ pub async fn muster(engine: &OrchestratorEngine, army: &Army, config: Option<&Pa
     let pen = Pen::stdout();
     let show = |spans: Vec<Span<'static>>| println!("{}", pen.write(&Line::from(spans)));
 
-    // Every CLI is asked for its version at the same time.
+    // Every built-in CLI is asked for its version at the same time.
     let asked: Vec<_> = army
         .cohorts
         .iter()
-        .map(|c| c.binary.clone().filter(|_| c.ready))
+        .map(|c| {
+            c.binary
+                .clone()
+                .filter(|b| c.ready && c.kind != crate::config::ProviderKind::CustomCli && !b.contains('/') && !b.contains('\\'))
+        })
         .map(|binary| tokio::spawn(async move { tui::feed::version(&binary?).await }))
         .collect();
     let mut versions = Vec::new();
@@ -164,7 +168,7 @@ pub async fn muster(engine: &OrchestratorEngine, army: &Army, config: Option<&Pa
     let paths: std::collections::HashMap<String, String> =
         engine.router.provider_statuses().into_iter().map(|p| (p.status.name, p.status.detail)).collect();
     let names = army.cohorts.iter().map(|c| width(&c.name)).max().unwrap_or(0) + 2;
-    let ids = army.cohorts.iter().map(|c| c.id.len()).max().unwrap_or(0) + 2;
+    let ids = army.cohorts.iter().map(|c| width(&c.id)).max().unwrap_or(0) + 2;
     show(vec![Span::styled("Cohorts", theme::bold(theme::TEXT))]);
     for (cohort, version) in army.cohorts.iter().zip(&versions) {
         let (sign, note) = if cohort.ready {

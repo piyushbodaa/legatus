@@ -128,6 +128,23 @@ pub async fn run_legion(
         }
     }
 
+    // Normalize empty or duplicate task keys so SQLite UNIQUE(mission_id, task_key) never fails.
+    let mut seen_keys = std::collections::HashSet::new();
+    for (idx, t) in plan.tasks.iter_mut().enumerate() {
+        let base = if t.key.trim().is_empty() {
+            format!("task_{}", idx + 1)
+        } else {
+            t.key.trim().to_string()
+        };
+        let mut candidate = base.clone();
+        let mut suffix = 2usize;
+        while !seen_keys.insert(candidate.clone()) {
+            candidate = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+        t.key = candidate;
+    }
+
     // Validate DAG; if planner accidentally introduced a cycle or invalid dependency, strip broken edges cleanly.
     if dag::validate_dag(&plan.tasks).is_err() {
         let valid_keys: std::collections::HashSet<String> =
@@ -209,9 +226,12 @@ pub async fn synthesize_mission(
     completed_tasks: &[TaskNode],
     ctx: &DagRunContext,
 ) -> Result<String> {
+    if ctx.cancel.is_cancelled() {
+        return Err(LegatusError::Cancelled("recalled".into()));
+    }
     // Nobody should be paid to report that nothing was done, and it has not been done well.
     let done = |t: &TaskNode| t.status == TaskStatus::Completed;
-    if !completed_tasks.iter().any(done) && !ctx.cancel.is_cancelled() {
+    if !completed_tasks.iter().any(done) {
         let why = completed_tasks.iter().find(|t| t.status == TaskStatus::Failed);
         let why = why.and_then(|t| Some(format!(". {}: {}", t.key, t.error.as_deref()?))).unwrap_or_default();
         return Err(LegatusError::Internal(format!("nobody could do their part{why}")));

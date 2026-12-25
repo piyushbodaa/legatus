@@ -4,8 +4,11 @@
 # only the sections you want to change. One thing to know: the [providers] and the [routes]
 # are each taken as a whole. If you list one provider, the others no longer exist.
 #
-# Legatus reads ./legatus.toml, or else ~/.config/legatus/legatus.toml. On a Mac the second
-# one is ~/Library/Application Support/legatus/legatus.toml. `--config` names another file.
+# Legatus reads ./legatus.toml, or else ~/.config/legatus/legatus.toml (macOS:
+# ~/Library/Application Support/legatus/legatus.toml; Windows: %APPDATA%\legatus\legatus.toml).
+# `--config` names another file. For safety, an implicitly loaded ./legatus.toml cannot override
+# binaries, base URLs, headers, extra_args, custom CLIs, or permission-bypass flags unless
+# explicitly selected with `--config` or LEGATUS_CONFIG.
 
 
 # How orders are carried out
@@ -23,11 +26,12 @@ failure_threshold = 3
 cooldown_secs = 30
 half_open_max_probes = 1
 
-# All campaigns are kept in one file, by default ~/.local/share/legatus/legatus.db.
+# All campaigns are kept in one file, by default ~/.local/share/legatus/legatus.db
+# (macOS: ~/Library/Application Support/legatus/legatus.db; Windows: %LOCALAPPDATA%\legatus\legatus.db).
 # [storage]
 # database_path = "/another/place/legatus.db"
 
-# For `legatus serve`.
+# For `legatus serve`. Cross-origin requests are disallowed by default; set cors_origins to allow specific origins.
 [server]
 host = "127.0.0.1"
 port = 7700

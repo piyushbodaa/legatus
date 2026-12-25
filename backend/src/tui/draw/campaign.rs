@@ -24,8 +24,8 @@ pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) {
         return map::draw(app, body, buf);
     }
     let beside = body.width >= 104 && campaign.agents.len() > 1;
-    let rail = if beside { (body.width * 37 / 100).clamp(38, 58) } else { 0 };
-    let room = body.width - rail - if beside { 4 } else { 2 };
+    let rail = if beside { ((u32::from(body.width) * 37 / 100) as u16).clamp(38, 58) } else { 0 };
+    let room = body.width.saturating_sub(rail).saturating_sub(if beside { 4 } else { 2 });
     draw_log(app, Rect::new(body.x + 1, body.y, room.min(112), body.height), beside, buf);
     if beside {
         draw_ranks(app, Rect::new(body.right() - rail, body.y, rail, body.height), buf);
@@ -337,6 +337,9 @@ fn draw_ranks(app: &mut App, area: Rect, buf: &mut Buffer) {
     let order = app.ranks();
     let area = Rect::new(area.x, area.y + 1, area.width, area.height.saturating_sub(1));
     let high = area.height as usize;
+    if high == 0 {
+        return;
+    }
     let each = [3, 2].into_iter().find(|n| order.len() * n <= high).unwrap_or(1);
     let shown = (high / each).min(order.len());
     let at = order.iter().position(|i| *i == app.agent).unwrap_or(0);
@@ -377,10 +380,10 @@ fn draw_ranks(app: &mut App, area: Rect, buf: &mut Buffer) {
         put(buf, area.x + 1, y, right.saturating_sub(area.x + 2), spans);
         if each > 1 {
             let (text, color) = activity(agent, campaign.phase);
-            put(buf, area.x + 3, y + 1, area.width - 4, vec![span(fit(&text, area.width as usize - 4), color)]);
+            put(buf, area.x + 3, y + 1, area.width.saturating_sub(4), vec![span(fit(&text, (area.width as usize).saturating_sub(4)), color)]);
         }
     }
-    let after = order.len() - first - shown;
+    let after = order.len().saturating_sub(first + shown);
     if after > 0 {
         put_right(buf, area.right() - 1, area.y - 1, vec![span(format!("{after} more below"), theme::FAINT)]);
     }

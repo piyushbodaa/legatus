@@ -48,7 +48,7 @@ pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) -> (u16, u16) {
 
     let rows = app.editor.rows(app.order_width);
     let (row, column) = app.editor.place(&rows);
-    let high = area.height as usize - 2;
+    let high = area.height.saturating_sub(2).max(1) as usize;
     let first = (row + 1).saturating_sub(high);
     let x = area.x + 4;
     let receivers = app.receivers().filter(|_| !command);
@@ -73,7 +73,9 @@ pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) -> (u16, u16) {
     }
 
     labels(app, area, buf, receivers);
-    (x + column as u16, area.y + 1 + (row - first) as u16)
+    let cursor_x = (x + column as u16).min(area.right().saturating_sub(2));
+    let cursor_y = (area.y + 1 + (row - first) as u16).min(area.bottom().saturating_sub(1));
+    (cursor_x, cursor_y)
 }
 
 fn placeholder(app: &App) -> &'static str {
@@ -164,7 +166,13 @@ fn labels(app: &mut App, area: Rect, buf: &mut Buffer, receivers: Option<Vec<Str
     label(buf, area, area.y, true, spans);
 
     // Bottom left: how agents will work together.
-    let formation = if board { Formation::Open } else { app.standing.formation };
+    let formation = if board {
+        Formation::Open
+    } else if campaign.is_some() && app.standing.formation == Formation::Open {
+        Formation::Legion
+    } else {
+        app.standing.formation
+    };
     let spot = label(buf, area, bottom, false, vec![span(formation.name(), theme::TEXT)]);
     let room = wide.saturating_sub(spot.width as usize + 8);
     app.places.rows.push((spot, Hit::Formation));
@@ -346,9 +354,11 @@ pub fn draw_menu(app: &mut App, order: Rect, buf: &mut Buffer) {
         if here {
             ground(buf, Rect::new(area.x, y, area.width, 1), theme::HOVER);
         }
-        let name = format!("{:<names$}", fit(name, names));
+        let shown_name = fit(name, names);
+        let pad = " ".repeat(names.saturating_sub(width(&shown_name)));
+        let label = format!("{shown_name}{pad}");
         let color = if here { theme::BRIGHT } else { theme::SOFT };
-        let end = put(buf, area.x + 3, y, area.width - 4, vec![strong(name, color)]);
+        let end = put(buf, area.x + 3, y, area.width - 4, vec![strong(label, color)]);
         let room = area.right().saturating_sub(end + 4);
         let color = if here { theme::TEXT } else { theme::DIM };
         put(buf, end + 3, y, room, vec![span(fit(help, room as usize), color)]);

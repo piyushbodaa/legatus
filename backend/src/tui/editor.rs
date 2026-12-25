@@ -138,15 +138,23 @@ impl Editor {
             let mut space = None;
             for (i, g) in line.grapheme_indices(true) {
                 let at = start + i;
-                if used + width(g) > max {
+                let gw = width(g);
+                if used + gw > max {
                     // After the last space, or anywhere if one word fills the row.
-                    let cut = space.filter(|s| *s > row).unwrap_or(at);
-                    rows.push(row..cut);
-                    row = cut;
-                    used = width(&self.text[cut..at]);
-                    space = None;
+                    if let Some(cut) = space.filter(|s| *s > row) {
+                        rows.push(row..cut);
+                        row = cut;
+                        used = width(&self.text[cut..at]);
+                        space = None;
+                    }
+                    if used + gw > max && at > row {
+                        rows.push(row..at);
+                        row = at;
+                        used = 0;
+                        space = None;
+                    }
                 }
-                used += width(g);
+                used += gw;
                 if g == " " {
                     space = Some(at + 1);
                 }
@@ -248,5 +256,21 @@ mod tests {
         assert!(e.vertical(8, true));
         assert!(e.vertical(8, true));
         assert!(!e.vertical(8, true));
+    }
+
+    #[test]
+    fn wide_grapheme_after_space_never_overflows_row() {
+        for sample in ["a 漢字漢字", " 1234漢", "a 漢漢漢", "x 👩‍👩‍👧👩‍👩‍👧"] {
+            let e = editor(sample);
+            for max in [4, 5, 6] {
+                let rows = e.rows(max);
+                assert!(!rows.is_empty());
+                for r in &rows {
+                    let piece = &e.text[r.clone()];
+                    assert!(!piece.is_empty(), "empty row for {sample:?} at {max}: {rows:?}");
+                    assert!(width(piece) <= max, "{piece:?} exceeds {max} for {sample:?}");
+                }
+            }
+        }
     }
 }

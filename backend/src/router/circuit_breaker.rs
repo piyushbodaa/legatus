@@ -50,11 +50,14 @@ impl CircuitBreaker {
         }
     }
 
-    /// Returns true if a request is permitted to attempt this provider.
-    pub fn allow_request(&self) -> bool {
+    /// Returns a probe guard if a request is permitted to attempt this provider.
+    /// If the guard is dropped without calling `record_success` or `record_failure`
+    /// (e.g. on cancellation, budget error, or task abort), any consumed half-open probe
+    /// slot is automatically released.
+    pub fn acquire_probe(&self) -> Option<ProbeGuard<'_>> {
         let mut g = self.inner.lock();
-        match g.state {
-            CircuitState::Closed => true,
+        let half_open = match g.state {
+            CircuitState::Closed => false,
             CircuitState::Open => {
                 let cooldown = Duration::from_secs(self.cfg.cooldown_secs);
                 if g.opened_at
@@ -64,7 +67,7 @@ impl CircuitBreaker {
                     g.half_open_probes = 1;
                     true
                 } else {
-                    false
+                    return None;
                 }
             }
             CircuitState::HalfOpen => {
@@ -72,10 +75,24 @@ impl CircuitBreaker {
                     g.half_open_probes += 1;
                     true
                 } else {
-                    false
+                    return None;
                 }
             }
-        }
+        };
+        Some(ProbeGuard {
+            breaker: self,
+            half_open,
+            settled: false,
+        })
+    }
+
+    /// Returns true if a request is permitted to attempt this provider.
+    pub fn allow_request(&self) -> bool {
+        let Some(mut guard) = self.acquire_probe() else {
+            return false;
+        };
+        guard.settled = true;
+        true
     }
 
     pub fn record_success(&self) {
@@ -100,6 +117,13 @@ impl CircuitBreaker {
         }
     }
 
+    fn release_probe(&self) {
+        let mut g = self.inner.lock();
+        if g.state == CircuitState::HalfOpen {
+            g.half_open_probes = g.half_open_probes.saturating_sub(1);
+        }
+    }
+
     pub fn snapshot(&self) -> CircuitSnapshot {
         let mut g = self.inner.lock();
         // Refresh open -> half_open visibility for dashboards without consuming a probe.
@@ -118,6 +142,34 @@ impl CircuitBreaker {
             consecutive_failures: g.consecutive_failures,
             total_successes: g.total_successes,
             total_failures: g.total_failures,
+        }
+    }
+}
+
+/// RAII guard for a circuit-breaker attempt. Releases a half-open probe slot on drop
+/// if neither `record_success` nor `record_failure` was called.
+pub struct ProbeGuard<'a> {
+    breaker: &'a CircuitBreaker,
+    half_open: bool,
+    settled: bool,
+}
+
+impl ProbeGuard<'_> {
+    pub fn record_success(&mut self) {
+        self.settled = true;
+        self.breaker.record_success();
+    }
+
+    pub fn record_failure(&mut self) {
+        self.settled = true;
+        self.breaker.record_failure();
+    }
+}
+
+impl Drop for ProbeGuard<'_> {
+    fn drop(&mut self) {
+        if self.half_open && !self.settled {
+            self.breaker.release_probe();
         }
     }
 }

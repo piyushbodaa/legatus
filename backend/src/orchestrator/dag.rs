@@ -158,6 +158,15 @@ pub async fn execute_dag(
 
     loop {
         if ctx.cancel.is_cancelled() {
+            // Give sibling tasks sharing `ctx.cancel` a brief window to stop their CLIs gracefully.
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+                while let Some(res) = join_set.join_next().await {
+                    if let Ok(outcome) = res {
+                        tasks.insert(outcome.task.key.clone(), outcome.task);
+                    }
+                }
+            })
+            .await;
             join_set.abort_all();
             for task in tasks.values_mut() {
                 if !task.status.is_terminal() {
@@ -354,6 +363,7 @@ async fn run_single_task(
     };
 
     'cycles: for cycle in 0..max_cycles {
+        spawned.clear();
         task.attempts += 1;
         if cycle > 0 {
             task.revisions += 1;
@@ -544,7 +554,29 @@ async fn run_single_task(
                                     .with_task(&task.id)
                                     .with_agent(&task.key),
                                 );
-                                break 'review;
+                                if cycle + 1 < max_cycles {
+                                    revision_feedback = Some(format!(
+                                        "The reviewer did not return a clear approval; address their notes:\n{}",
+                                        preview(&c_resp.content, 600)
+                                    ));
+                                    task.status = TaskStatus::Running;
+                                    let _ = ctx.store.upsert_task(&task);
+                                    continue 'cycles;
+                                }
+                                task.status = TaskStatus::Failed;
+                                task.error = Some("the review gave no clear verdict".to_string());
+                                task.completed_at = Some(Utc::now());
+                                let _ = ctx.store.upsert_task(&task);
+                                ctx.events.emit(
+                                    SwarmEvent::new(
+                                        &mission.id,
+                                        SwarmEventKind::TaskFailed,
+                                        format!("Task '{}' failed: the review gave no clear verdict", task.key),
+                                    )
+                                    .with_task(&task.id)
+                                    .with_agent(&task.key),
+                                );
+                                return TaskOutcome { task, spawned: Vec::new() };
                             };
 
                             task.critic_feedback = Some(verdict.feedback.clone());
@@ -597,6 +629,28 @@ async fn run_single_task(
                                 );
                                 continue 'cycles;
                             }
+                        }
+                        Err(e @ (LegatusError::Cancelled(_) | LegatusError::BudgetExceeded { .. })) => {
+                            let is_cancelled = matches!(e, LegatusError::Cancelled(_));
+                            let err_msg = e.to_string();
+                            task.status = if is_cancelled {
+                                TaskStatus::Cancelled
+                            } else {
+                                TaskStatus::Failed
+                            };
+                            task.error = Some(err_msg.clone());
+                            task.completed_at = Some(Utc::now());
+                            let _ = ctx.store.upsert_task(&task);
+                            ctx.events.emit(
+                                SwarmEvent::new(
+                                    &mission.id,
+                                    SwarmEventKind::TaskFailed,
+                                    format!("Task '{}' stopped during review: {err_msg}", task.key),
+                                )
+                                .with_task(&task.id)
+                                .with_agent(&task.key),
+                            );
+                            return TaskOutcome { task, spawned: Vec::new() };
                         }
                         Err(e) => {
                             ctx.events.emit(

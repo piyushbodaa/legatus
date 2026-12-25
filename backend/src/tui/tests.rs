@@ -445,3 +445,57 @@ async fn the_list_at_camp_moves_with_keys_and_wheel() {
     assert_eq!(stage.app.picked, Some(0));
     assert!(stage.screen(100, 26).iter().any(|row| row.contains("Order number 13")));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn small_window_with_queue_and_reduced_motion_and_paste_and_idle_work() {
+    let mut stage = Stage::open(4);
+    stage.until("camp is read", |app| app.camp_read).await;
+
+    // H2: Raw paste is sanitized of ANSI escapes and control characters.
+    stage.control('c');
+    stage.app.handle(Msg::Input(Event::Paste("fix\x1b[31m\tnow\x07\r\nnext".into())));
+    assert_eq!(stage.app.editor.text(), "fix    now\nnext");
+
+    // Ctrl+H deletes one grapheme, not the whole word.
+    stage.control('h');
+    assert_eq!(stage.app.editor.text(), "fix    now\nnex");
+    stage.control('c');
+
+    // H18.1: Hidden scroll keys in Camp do not spin next_frame at 60fps.
+    stage.hold(KeyModifiers::SHIFT, KeyCode::Up);
+    stage.app.tick(Instant::now() + Duration::from_secs(10));
+    assert_ne!(stage.app.next_frame(), Some(super::motion::FRAME));
+
+    // H18.2: With motion off, a notice renders visibly (fg != GROUND) immediately.
+    stage.order("/motion");
+    assert!(!stage.app.motion);
+    stage.app.say(super::model::Tone::Warn, "Visible warning");
+    let area = Rect::new(0, 0, 80, 24);
+    let mut buf = Buffer::empty(area);
+    draw(&mut stage.app, area, &mut buf);
+    let notice_visible = (0..area.height).any(|y| {
+        let row: String = (0..area.width).map(|x| buf[(x, y)].symbol()).collect();
+        if let Some(col) = row.find("Visible warning") {
+            buf[(col as u16, y)].fg != super::theme::GROUND
+        } else {
+            false
+        }
+    });
+    assert!(notice_visible, "notice must not be drawn in GROUND colour when motion is off");
+
+    // C2: Height 9 with 3 queued orders and a 3-line editor must never underflow or panic.
+    stage.order("Initial order");
+    stage.until("campaign is open", |app| app.view == View::Campaign).await;
+    let id = stage.app.campaign.as_ref().unwrap().id.clone();
+    stage.app.queue.insert(
+        id,
+        vec![
+            ("First queued".into(), stage.app.standing.clone()),
+            ("Second queued".into(), stage.app.standing.clone()),
+            ("Third queued".into(), stage.app.standing.clone()),
+        ],
+    );
+    stage.app.editor.set("line one\nline two\nline three");
+    stage.screen(40, 9);
+    stage.engine.shutdown().await;
+}

@@ -75,9 +75,9 @@ impl Store {
 
         conn.execute_batch(
             r#"
+            PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
-            PRAGMA busy_timeout = 5000;
             PRAGMA foreign_keys = ON;
 
             CREATE TABLE IF NOT EXISTS missions (
@@ -292,13 +292,21 @@ impl Store {
         // over from a Legatus that was closed or killed.
         let mut in_use = None;
         if path != ":memory:"
-            && let Ok(file) = File::create(format!("{path}.lock"))
+            && let Ok(file) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(format!("{path}.lock"))
         {
             if file.try_lock().is_ok() {
                 close_unfinished_work(&conn)?;
+                #[cfg(not(unix))]
                 let _ = file.unlock();
             }
-            let _ = file.try_lock_shared();
+            // Blocking shared lock ensures we never run unlocked if another process is
+            // briefly finishing recovery, and atomically downgrades on Unix `flock`.
+            let _ = file.lock_shared();
             in_use = Some(Arc::new(file));
         }
 
@@ -308,12 +316,10 @@ impl Store {
         })
     }
 
-    /// Everything started so far, newest first: boards, and missions grouped with the
-    /// orders that followed them.
-    pub fn list_campaigns(&self, limit: usize) -> Result<Vec<CampaignSummary>> {
+    /// Boards only, newest first, as campaign summaries.
+    pub fn list_board_campaigns(&self, limit: usize) -> Result<Vec<CampaignSummary>> {
         let conn = self.conn.lock();
         let mut found = Vec::new();
-
         let mut boards = conn.prepare(
             r#"
             SELECT b.*,
@@ -346,14 +352,34 @@ impl Store {
         for row in rows {
             found.push(row?);
         }
+        Ok(found)
+    }
 
-        // Newest first, so the first mission seen of a campaign is its latest one.
+    /// Everything started so far, newest first: boards, and missions grouped with the
+    /// orders that followed them.
+    pub fn list_campaigns(&self, limit: usize) -> Result<Vec<CampaignSummary>> {
+        let mut found = self.list_board_campaigns(limit)?;
+        let conn = self.conn.lock();
+
+        // Pick the newest `limit` campaigns by latest activity first, then load every mission
+        // belonging to those campaigns so multi-order campaigns are never split by LIMIT.
         let mut missions = conn.prepare(
             r#"
+            WITH roots AS (
+                SELECT
+                    COALESCE(json_extract(config_json, '$.metadata.campaign'), id) AS root_id,
+                    MAX(COALESCE(completed_at, started_at, created_at)) AS last_at
+                FROM missions
+                GROUP BY root_id
+                ORDER BY last_at DESC
+                LIMIT ?1
+            )
             SELECT m.*,
                 (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id) AS agents,
                 (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.status IN ('running', 'verifying')) AS working
-            FROM missions m ORDER BY m.created_at DESC LIMIT ?1
+            FROM missions m
+            WHERE COALESCE(json_extract(m.config_json, '$.metadata.campaign'), m.id) IN (SELECT root_id FROM roots)
+            ORDER BY m.created_at DESC
             "#,
         )?;
         let rows = missions.query_map(params![limit as i64], |r| {
@@ -368,12 +394,16 @@ impl Store {
             let (mission, agents, working) = row?;
             let root = campaign_of(&mission).to_string();
             let tokens = mission.usage.input_tokens + mission.usage.output_tokens;
+            let updated_at = mission.completed_at.or(mission.started_at).unwrap_or(mission.created_at);
             if let Some(&i) = at.get(&root) {
                 let campaign = &mut found[i];
                 campaign.orders += 1;
                 campaign.messages += agents as u64;
                 campaign.tokens += tokens;
                 campaign.cost_usd += mission.usage.cost_usd;
+                if updated_at > campaign.updated_at {
+                    campaign.updated_at = updated_at;
+                }
                 // The first order names the campaign.
                 campaign.title = mission.title;
                 campaign.created_at = mission.created_at;
@@ -395,7 +425,7 @@ impl Store {
                 tokens,
                 cost_usd: mission.usage.cost_usd,
                 created_at: mission.created_at,
-                updated_at: mission.completed_at.or(mission.started_at).unwrap_or(mission.created_at),
+                updated_at,
             });
         }
         found.sort_by_key(|c| std::cmp::Reverse(c.updated_at));
@@ -427,6 +457,10 @@ impl Store {
     }
 
     fn resolve(&self, table: &str, newest: &str, prefix: &str) -> Result<String> {
+        let prefix = prefix.trim();
+        if prefix.is_empty() {
+            return Err(LegatusError::Validation("id prefix cannot be empty".into()));
+        }
         let conn = self.conn.lock();
         let ids: Vec<String> = if prefix == "last" {
             conn.prepare(&format!("SELECT id FROM {table} ORDER BY {newest} DESC LIMIT 1"))?
@@ -779,10 +813,11 @@ impl Store {
         value: &Value,
         author: &str,
     ) -> Result<BlackboardEntry> {
-        let conn = self.conn.lock();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = Utc::now();
         let value_json = serde_json::to_string(value)?;
-        let current_version: Option<i64> = conn
+        let current_version: Option<i64> = tx
             .query_row(
                 "SELECT version FROM blackboard WHERE mission_id = ?1 AND key = ?2",
                 params![mission_id, key],
@@ -791,7 +826,7 @@ impl Store {
             .optional()?;
         let next_version = current_version.unwrap_or(0) + 1;
 
-        conn.execute(
+        tx.execute(
             r#"
             INSERT INTO blackboard (mission_id, key, value_json, author, version, updated_at)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -810,6 +845,7 @@ impl Store {
                 now.to_rfc3339(),
             ],
         )?;
+        tx.commit()?;
 
         Ok(BlackboardEntry {
             mission_id: mission_id.to_string(),
@@ -1214,6 +1250,17 @@ impl Store {
         Ok(())
     }
 
+    /// Advance an agent's read watermark without changing session or stats.
+    pub fn advance_board_agent_seq(&self, board_id: &str, handle: &str, seq: u64) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE board_agents SET last_seen_seq = MAX(last_seen_seq, ?1)
+             WHERE board_id = ?2 AND handle = ?3",
+            params![seq as i64, board_id, handle],
+        )?;
+        Ok(())
+    }
+
     /// A turn that was broken off: keep its session, and do not ask for the same again.
     pub fn end_board_agent_turn_early(
         &self,
@@ -1222,19 +1269,21 @@ impl Store {
         last_seen_seq: u64,
         session: Option<(&str, &str)>,
     ) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute(
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
             "UPDATE board_agents SET last_seen_seq = MAX(last_seen_seq, ?1)
              WHERE board_id = ?2 AND handle = ?3",
             params![last_seen_seq as i64, board_id, handle],
         )?;
         if let Some((provider, session_id)) = session {
-            conn.execute(
+            tx.execute(
                 "UPDATE board_agents SET last_provider = ?1, session_id = ?2
                  WHERE board_id = ?3 AND handle = ?4",
                 params![provider, session_id, board_id, handle],
             )?;
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1249,9 +1298,10 @@ impl Store {
         last_seen_seq: u64,
         usage: &UsageStats,
     ) -> Result<()> {
-        let conn = self.conn.lock();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = Utc::now().to_rfc3339();
-        conn.execute(
+        tx.execute(
             r#"
             UPDATE board_agents
             SET session_id = COALESCE(?1, session_id),
@@ -1282,7 +1332,7 @@ impl Store {
                 handle,
             ],
         )?;
-        conn.execute(
+        tx.execute(
             r#"
             UPDATE boards
             SET input_tokens = input_tokens + ?1,
@@ -1303,19 +1353,21 @@ impl Store {
                 board_id,
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn insert_board_message(&self, mut msg: BoardMessage) -> Result<BoardMessage> {
-        let conn = self.conn.lock();
-        let next_seq: i64 = conn.query_row(
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let next_seq: i64 = tx.query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM board_messages WHERE board_id = ?1",
             params![msg.board_id],
             |r| r.get(0),
         )?;
         msg.seq = next_seq as u64;
         let mentions_json = serde_json::to_string(&msg.mentions)?;
-        conn.execute(
+        tx.execute(
             r#"
             INSERT INTO board_messages (
                 id, board_id, seq, sender, sender_kind, mentions_json, content,
@@ -1347,10 +1399,11 @@ impl Store {
                 msg.created_at.to_rfc3339(),
             ],
         )?;
-        conn.execute(
+        tx.execute(
             "UPDATE boards SET message_count = message_count + 1, updated_at = ?1 WHERE id = ?2",
             params![msg.created_at.to_rfc3339(), msg.board_id],
         )?;
+        tx.commit()?;
         Ok(msg)
     }
 

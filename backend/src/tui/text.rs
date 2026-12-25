@@ -41,9 +41,31 @@ pub fn plain(text: &str) -> String {
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
-            '\x1b' => match chars.next() {
-                Some('[') => while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {},
-                Some(']') => while chars.next().is_some_and(|c| c != '\x07' && c != '\x1b') {},
+            '\x1b' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\x07' {
+                            break;
+                        }
+                        if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some('(' | ')') => {
+                    chars.next();
+                    chars.next();
+                }
                 _ => {}
             },
             '\t' => out.push_str("    "),
@@ -68,10 +90,14 @@ pub fn wrap(spans: Vec<Span<'static>>, max: usize, hang: Vec<Span<'static>>) -> 
     let mut used = 0;
     let mut word: Vec<Span<'static>> = Vec::new();
     let mut word_width = 0;
-    // Room to break lines only matters once something other than the hang is on the line.
+    // Room to break lines only matters once something other than the hang or leading spaces is on the line.
     let mut empty = true;
 
-    let mut place = |word: &mut Vec<Span<'static>>, word_width: &mut usize, used: &mut usize, empty: &mut bool| {
+    let mut place = |word: &mut Vec<Span<'static>>,
+                     word_width: &mut usize,
+                     used: &mut usize,
+                     empty: &mut bool,
+                     is_space: bool| {
         if word.is_empty() {
             return;
         }
@@ -84,6 +110,7 @@ pub fn wrap(spans: Vec<Span<'static>>, max: usize, hang: Vec<Span<'static>>) -> 
             }
             lines.push(hang.clone());
             *used = hang_width;
+            *empty = true;
         }
         for piece in word.drain(..) {
             if *used + width(&piece.content) <= max {
@@ -95,29 +122,34 @@ pub fn wrap(spans: Vec<Span<'static>>, max: usize, hang: Vec<Span<'static>>) -> 
             let style = piece.style;
             let mut part = String::new();
             for g in piece.content.graphemes(true) {
-                if *used + width(g) > max {
-                    push(lines.last_mut().expect("there is a line"), Span::styled(std::mem::take(&mut part), style));
+                let gw = width(g);
+                if *used + gw > max && (*used > hang_width || !part.is_empty()) {
+                    if !part.is_empty() {
+                        push(lines.last_mut().expect("there is a line"), Span::styled(std::mem::take(&mut part), style));
+                    }
                     lines.push(hang.clone());
                     *used = hang_width;
                 }
-                *used += width(g);
+                *used += gw;
                 part.push_str(g);
             }
             push(lines.last_mut().expect("there is a line"), Span::styled(part, style));
         }
         *word_width = 0;
-        *empty = false;
+        if !is_space {
+            *empty = false;
+        }
     };
 
     for span in spans {
         for piece in span.content.split_word_bounds() {
             if piece.chars().all(|c| c == ' ') && !piece.is_empty() {
-                place(&mut word, &mut word_width, &mut used, &mut empty);
+                place(&mut word, &mut word_width, &mut used, &mut empty, false);
                 if used + piece.len() <= max && !(empty && used == hang_width && hang_width > 0) {
                     word.push(Span::styled(piece.to_string(), span.style));
                     word_width = piece.len();
                     // A space belongs to neither word, so it is placed at once.
-                    place(&mut word, &mut word_width, &mut used, &mut empty);
+                    place(&mut word, &mut word_width, &mut used, &mut empty, true);
                 }
             } else {
                 word.push(Span::styled(piece.to_string(), span.style));
@@ -125,7 +157,7 @@ pub fn wrap(spans: Vec<Span<'static>>, max: usize, hang: Vec<Span<'static>>) -> 
             }
         }
     }
-    place(&mut word, &mut word_width, &mut used, &mut empty);
+    place(&mut word, &mut word_width, &mut used, &mut empty, false);
     lines.into_iter().map(Line::from).collect()
 }
 
@@ -206,7 +238,9 @@ pub fn markdown(source: &str, max: usize, base: Style) -> Vec<Line<'static>> {
             out.extend(wrap(inline(body[level..].trim(), style), max, Vec::new()));
             continue;
         }
-        if body.len() >= 3 && ["---", "***", "___"].contains(&&body[..3]) && body.chars().all(|c| "-*_ ".contains(c)) {
+        if (body.starts_with("---") || body.starts_with("***") || body.starts_with("___"))
+            && body.chars().all(|c| "-*_ ".contains(c))
+        {
             out.push(Line::styled("─".repeat(max.min(48)), theme::fg(theme::EDGE)));
             continue;
         }
@@ -532,5 +566,16 @@ mod tests {
         assert_eq!(fit("hello world", 8), "hello w…");
         assert_eq!(fit("hello", 8), "hello");
         assert_eq!(fit("漢字漢字", 5), "漢字…");
+    }
+
+    #[test]
+    fn multibyte_lines_and_osc_st_and_indented_long_words_are_safe() {
+        assert_eq!(md("It’s fixed", 40), ["It’s fixed"]);
+        assert_eq!(md("🚀 Deployed", 40), ["🚀 Deployed"]);
+        assert_eq!(md("éé", 40), ["éé"]);
+        assert_eq!(md("---", 10), ["──────────"]);
+        assert_eq!(plain("\x1b]0;title\x1b\\ok\x1b(B!"), "ok!");
+        let wrapped = md("  abcdefghijkl", 8);
+        assert!(!wrapped[0].trim().is_empty(), "no blank first line: {wrapped:?}");
     }
 }

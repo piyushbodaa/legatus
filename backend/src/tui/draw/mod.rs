@@ -33,15 +33,23 @@ pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) -> Option<(u16, u16)> {
     // Air at the edges, as far as there is room for it.
     let side = if area.width >= 72 { 2 } else { 1 };
     let (top, gap, foot) = (u16::from(area.height >= 26), u16::from(area.height >= 32), u16::from(area.height >= 30));
-    let inner = Rect::new(area.x + side, area.y + top, area.width - 2 * side, area.height - top - foot);
+    let inner = Rect::new(
+        area.x + side,
+        area.y + top,
+        area.width.saturating_sub(2 * side),
+        area.height.saturating_sub(top + foot),
+    );
 
-    let bar = inner.bottom() - 1;
-    let high = order::height(app, inner);
-    let order = Rect::new(inner.x, bar - gap - high, inner.width, high);
-    let queued = order::queued(app).len().min(3) as u16;
+    let bar = inner.bottom().saturating_sub(1);
+    let max_order = inner.height.saturating_sub(2 + gap).max(3);
+    let high = order::height(app, inner).min(max_order);
+    let order_y = bar.saturating_sub(gap).saturating_sub(high).max(inner.y);
+    let order = Rect::new(inner.x, order_y, inner.width, bar.saturating_sub(gap).saturating_sub(order_y));
+    let max_queued = order.y.saturating_sub(inner.y).saturating_sub(1);
+    let queued = (order::queued(app).len().min(3) as u16).min(max_queued);
     // One row stays free above the order box, for a word from Legatus.
-    let word = order.y - queued - 1;
-    let body = Rect::new(inner.x, inner.y, inner.width, word - inner.y);
+    let word = order.y.saturating_sub(queued).saturating_sub(1).max(inner.y);
+    let body = Rect::new(inner.x, inner.y, inner.width, word.saturating_sub(inner.y));
 
     match app.view {
         View::Camp => camp::draw(app, body, buf),
@@ -54,8 +62,14 @@ pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) -> Option<(u16, u16)> {
 
     order::draw_queued(app, Rect::new(inner.x, word + 1, inner.width, queued), buf);
     if let Some((tone, text, since)) = &app.notice {
-        let color = mix(theme::GROUND, tone_color(*tone), ease_out(progress(*since, app.now, 160)));
-        put(buf, inner.x + 2, word, inner.width - 4, vec![span(fit(text, inner.width as usize - 4), color)]);
+        let base = tone_color(*tone);
+        let color = if app.motion {
+            mix(theme::GROUND, base, ease_out(progress(*since, app.now, 160)))
+        } else {
+            base
+        };
+        let room = inner.width.saturating_sub(4);
+        put(buf, inner.x + 2, word, room, vec![span(fit(text, room as usize), color)]);
     }
     let cursor = order::draw(app, order, buf);
     order::draw_bar(app, Rect::new(inner.x, bar, inner.width, 1), buf);
@@ -245,6 +259,9 @@ pub(super) fn activity(agent: &Agent, phase: Phase) -> (String, Color) {
 
 /// `▛▜ Legatus › campaign › agent`, and at the right how it is going.
 pub(super) fn head(app: &mut App, area: Rect, buf: &mut Buffer) {
+    if area.height == 0 || area.width < 4 {
+        return;
+    }
     let Some(campaign) = &app.campaign else { return };
     let agent = (app.view == View::Agent).then(|| campaign.agents.get(app.agent)).flatten();
     let y = area.y;

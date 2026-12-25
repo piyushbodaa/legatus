@@ -15,7 +15,7 @@ You give one order. Legatus splits the work between Claude Code, Codex, Grok Bui
 You need [Rust](https://rustup.rs) 1.89 or newer, and at least one agent CLI that is installed and signed in.
 
 ```sh
-cargo install --git https://github.com/piyushbodaa/legatus
+cargo install --git https://github.com/piyushbodaa/legatus --locked
 legatus
 ```
 

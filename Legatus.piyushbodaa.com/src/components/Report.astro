@@ -150,6 +150,7 @@ const total = rows.reduce((sum, row) => sum + row.count, 0);
   }
 
   @media (prefers-reduced-motion: reduce) {
+    .labels,
     .labels:global(.shown) {
       transition: none;
     }

@@ -142,7 +142,7 @@ pub async fn run(
                 agents: roster(agents.as_deref(), folder.as_deref(), worktree),
                 initial_message: message,
             };
-            if request.initial_message.is_some() {
+            if request.initial_message.as_deref().is_some_and(|m| !m.trim().is_empty()) {
                 return follow::board(engine, army, json, None, |b| Ok(b.create_board(request)?.board.id)).await;
             }
             let detail = boards.create_board(request)?;
@@ -155,8 +155,7 @@ pub async fn run(
             if json {
                 return print::json(&store.list_boards(limit, 0)?);
             }
-            let all = store.list_campaigns(10_000)?;
-            print::campaigns(&all.into_iter().filter(|c| c.is_board).take(limit).collect::<Vec<_>>());
+            print::campaigns(&store.list_board_campaigns(limit)?);
         }
         BoardCommand::Inspect { board_id, json } => {
             let id = store.resolve_board(&board_id)?;
@@ -178,7 +177,7 @@ pub async fn run(
                 use_worktree: worktree.then_some(true),
                 initial_brief: brief,
             };
-            if request.initial_brief.is_some() {
+            if request.initial_brief.as_deref().is_some_and(|b| !b.trim().is_empty()) {
                 return follow::board(engine, army, false, Some(&id), |b| b.enlist_agent(&id, request).map(|_| id.clone())).await;
             }
             let agent = boards.enlist_agent(&id, request)?;

@@ -26,9 +26,12 @@ pub async fn mission(
 ) -> Result<ExitCode> {
     let (tx, rx) = channel();
     let feed = Feed::start(engine.clone(), army, tx, tokio::runtime::Handle::current());
-    let id = engine.submit_mission(request)?.0.id;
+    let (mission, handle) = engine.submit_mission(request)?;
+    let id = mission.id;
     let follower = Follower::new(feed, rx, id.clone(), false, json);
-    let ended = tokio::task::spawn_blocking(move || follower.run()).await??;
+    let follow_task = tokio::task::spawn_blocking(move || follower.run());
+    let _ = handle.await;
+    let ended = follow_task.await??;
     if json {
         let _ = print::json(&engine.store.get_mission_detail(&id)?)?;
     }
@@ -48,7 +51,9 @@ pub async fn board(
     let feed = Feed::start(engine.clone(), army, tx, tokio::runtime::Handle::current());
     let told = before.map(|id| feed.read(id, true)).transpose()?.map_or(0, |c| c.log.len());
     let id = wake(&engine.boards)?;
-    if !engine.boards.is_board_idle(&id) {
+    let current = feed.read(&id, true)?;
+    let replied = current.log.iter().skip(told).any(|l| !matches!(l.entry, Entry::Order(_)));
+    if !engine.boards.is_board_idle(&id) || replied {
         let mut follower = Follower::new(feed, rx, id.clone(), true, json);
         follower.printed = told;
         tokio::task::spawn_blocking(move || follower.run()).await??;

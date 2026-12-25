@@ -172,6 +172,41 @@ impl OrchestratorEngine {
         let req_clone = req;
 
         let handle = tokio::spawn(async move {
+            struct MissionGuard {
+                engine: OrchestratorEngine,
+                mission_id: String,
+                settled: bool,
+            }
+            impl Drop for MissionGuard {
+                fn drop(&mut self) {
+                    if !self.settled {
+                        self.engine.active_tokens.lock().remove(&self.mission_id);
+                        if std::thread::panicking() {
+                            let err_msg = "mission panicked unexpectedly";
+                            let _ = self.engine.store.update_mission_status(
+                                &self.mission_id,
+                                MissionStatus::Failed,
+                                None,
+                                Some(err_msg),
+                            );
+                            self.engine.events.emit(
+                                SwarmEvent::new(
+                                    &self.mission_id,
+                                    SwarmEventKind::MissionFailed,
+                                    format!("Mission failed: {err_msg}"),
+                                )
+                                .with_data(json!({ "error": err_msg })),
+                            );
+                        }
+                    }
+                }
+            }
+            let mut guard = MissionGuard {
+                engine: engine.clone(),
+                mission_id: mission_clone.id.clone(),
+                settled: false,
+            };
+
             let ctx = DagRunContext {
                 store: engine.store.clone(),
                 events: engine.events.clone(),
@@ -208,6 +243,7 @@ impl OrchestratorEngine {
             };
 
             engine.active_tokens.lock().remove(&mission_clone.id);
+            guard.settled = true;
             // Recalled at the last moment is recalled all the same.
             let outcome = match outcome {
                 Ok(_) if cancel.is_cancelled() => Err(LegatusError::Cancelled("recalled".into())),

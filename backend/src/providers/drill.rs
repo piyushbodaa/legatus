@@ -214,20 +214,25 @@ fn report() -> Vec<Beat> {
 
 /// On a board, whoever is asked by a person brings in up to two others and waits for them.
 fn talk(req: &BackendRequest) -> Vec<Beat> {
-    let me = req.agent_name.as_str();
+    let me = req.agent_name.to_ascii_lowercase();
     let others: Vec<&str> = req
         .system_prompt
         .as_deref()
         .unwrap_or_default()
         .lines()
         .filter_map(|l| l.strip_prefix("- @")?.split(' ').next())
-        .filter(|h| *h != me)
+        .filter(|h| !h.eq_ignore_ascii_case(&me))
         .collect();
     let latest = req.prompt.rfind("\n[#").or_else(|| req.prompt.find("[#")).map(|i| &req.prompt[i..]);
-    let from_person = latest.is_some_and(|m| m.contains("(human)"));
+    let from_person = latest.is_some_and(|m| {
+        m.split_once("]\n")
+            .map(|(header, _)| header)
+            .unwrap_or(m)
+            .contains("(human)")
+    });
     // The first line only says who wrote it.
     let named = latest.and_then(|m| m.split_once("]\n")).map(|(_, text)| extract_mentions(text, ""));
-    let place = named.and_then(|all| all.iter().position(|h| h == me)).unwrap_or(0);
+    let place = named.and_then(|all| all.iter().position(|h| h == &me)).unwrap_or(0);
 
     if from_person && others.len() >= 2 {
         return vec![
@@ -277,18 +282,26 @@ impl ModelBackend for DrillBackend {
     }
 
     async fn execute(&self, req: BackendRequest) -> Result<BackendResponse> {
+        if req.cancel.is_cancelled() {
+            return Err(LegatusError::Cancelled(format!("{} was stopped", req.agent_name)));
+        }
         let started = Instant::now();
         let call = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
-        let session = format!("drill-{}-{call}", self.name);
+        let session = req
+            .resume_session_id
+            .clone()
+            .unwrap_or_else(|| format!("drill-{}-{call}", self.name));
         // Percent of the natural pace, a little different for each agent.
         let base = self.config.simulated_latency_ms.unwrap_or(100);
         let own = 80 + req.agent_name.bytes().map(u64::from).sum::<u64>() % 45;
         let wait = async |millis: u64| {
+            let delay = millis.saturating_mul(base).saturating_mul(own) / 10_000;
             tokio::select! {
+                biased;
                 _ = req.cancel.cancelled() => {
                     Err(LegatusError::Cancelled(format!("{} was stopped", req.agent_name)))
                 }
-                _ = tokio::time::sleep(Duration::from_millis(millis * base * own / 10_000)) => Ok(()),
+                _ = tokio::time::sleep(Duration::from_millis(delay)) => Ok(()),
             }
         };
         let send = |signal: StreamSignal| {
@@ -329,7 +342,11 @@ impl ModelBackend for DrillBackend {
 
         Ok(BackendResponse {
             provider: self.name.clone(),
-            model: self.config.model.clone().unwrap_or_else(|| "simulated".into()),
+            model: req
+                .model_override
+                .clone()
+                .or_else(|| self.config.model.clone())
+                .unwrap_or_else(|| "simulated".into()),
             usage: UsageStats {
                 input_tokens: (req.prompt.len() / 4) as u64,
                 output_tokens: (content.len() / 4) as u64,

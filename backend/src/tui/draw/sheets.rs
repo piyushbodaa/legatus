@@ -1,6 +1,6 @@
 //! Sheets that lie on top of everything else until you put them away.
 
-use super::{clear, frame, ground, put, put_right, span, strong};
+use super::{clear, frame, ground, put, span, strong};
 use crate::tui::app::{App, Sheet};
 use crate::tui::text::{fit, plain, width, wrap};
 use crate::tui::theme::{self, mix};
@@ -53,11 +53,11 @@ pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) {
 
 /// A card in the middle of the screen. Returns the room inside.
 fn card(buf: &mut Buffer, area: Rect, wide: u16, high: u16, title: &str, hints: &[(&'static str, &str)]) -> Rect {
-    let (wide, high) = ((wide + 4).min(area.width - 2), (high + 4).min(area.height));
+    let (wide, high) = ((wide + 4).min(area.width.saturating_sub(2)), (high + 4).min(area.height));
     let card = Rect::new(area.x + (area.width - wide) / 2, area.y + (area.height - high) / 2, wide, high);
     clear(buf, card, theme::RAISED);
     frame(buf, card, theme::EDGE_ACTIVE);
-    put(buf, card.x + 2, card.y, wide - 4, vec![strong(format!(" {title} "), theme::BRIGHT)]);
+    put(buf, card.x + 2, card.y, wide.saturating_sub(4), vec![strong(format!(" {title} "), theme::BRIGHT)]);
     let mut spans = vec![span(" ", theme::DIM)];
     for (i, (key, what)) in hints.iter().enumerate() {
         if i > 0 {
@@ -66,11 +66,13 @@ fn card(buf: &mut Buffer, area: Rect, wide: u16, high: u16, title: &str, hints: 
         spans.extend([strong(*key, theme::SOFT), span(format!(":{what}"), theme::DIM)]);
     }
     spans.push(span(" ", theme::DIM));
-    put_right(buf, card.right() - 2, card.bottom() - 1, spans);
+    let hint_w = super::spans_width(&spans) as u16;
+    let hint_x = card.right().saturating_sub(2).saturating_sub(hint_w).max(card.x + 1);
+    put(buf, hint_x, card.bottom() - 1, card.right().saturating_sub(hint_x + 1), spans);
     for y in [card.y, card.bottom() - 1] {
         ground(buf, Rect::new(card.x, y, wide, 1), theme::RAISED);
     }
-    Rect::new(card.x + 2, card.y + 2, wide - 4, high.saturating_sub(4))
+    Rect::new(card.x + 2, card.y + 2, wide.saturating_sub(4), high.saturating_sub(4))
 }
 
 fn keys(area: Rect, buf: &mut Buffer) {
@@ -107,11 +109,19 @@ fn cohorts(app: &App, at: usize, area: Rect, buf: &mut Buffer) {
     let all = &app.army.cohorts;
     let hints = [("Space", "choose"), ("a", "all"), ("Enter", "done")];
     let inner = card(buf, area, 62, all.len() as u16 + 2, "Cohorts", &hints);
+    if inner.height == 0 {
+        return;
+    }
     put(buf, inner.x, inner.y, inner.width, vec![span("Who takes part in the next orders.", theme::SOFT)]);
     let chosen = app.army.chosen(&app.standing.cohorts);
     let names = all.iter().map(|c| width(&c.name)).max().unwrap_or(0).min(24) as u16;
-    for (i, cohort) in all.iter().enumerate() {
-        let line = Rect::new(inner.x - 1, inner.y + 2 + i as u16, inner.width + 2, 1);
+    let visible = (inner.height as usize).saturating_sub(2);
+    if visible == 0 {
+        return;
+    }
+    let first = (at + 1).saturating_sub(visible).min(all.len().saturating_sub(visible));
+    for (row, (i, cohort)) in all.iter().enumerate().skip(first).take(visible).enumerate() {
+        let line = Rect::new(inner.x - 1, inner.y + 2 + row as u16, inner.width + 2, 1);
         if line.y >= inner.bottom() {
             break;
         }
@@ -125,18 +135,24 @@ fn cohorts(app: &App, at: usize, area: Rect, buf: &mut Buffer) {
             (None, true) => (span("○ ", mix(theme::RAISED, color, 0.6)), theme::SOFT),
             (None, false) => (span("· ", theme::FAINT), theme::FAINT),
         };
-        put(buf, inner.x, line.y, names + 2, vec![sign, span(cohort.name.clone(), name)]);
+        put(buf, inner.x, line.y, (names + 2).min(inner.width), vec![sign, span(cohort.name.clone(), name)]);
         let version = match cohort.ready {
             _ if cohort.is_simulated() => "simulated".to_string(),
             true => app.versions.get(&cohort.id).cloned().unwrap_or_default(),
             false => cohort.missing().into(),
         };
-        put(buf, inner.x + names + 5, line.y, 14, vec![span(fit(&version, 14), theme::DIM)]);
+        let note_x = inner.x + names + 5;
+        let note_room = inner.right().saturating_sub(note_x).min(14);
+        if note_room > 0 {
+            put(buf, note_x, line.y, note_room, vec![span(fit(&version, note_room as usize), theme::DIM)]);
+        }
         // The first one leads, which matters more than its place in a list suggests.
         let part = if place == Some(0) { "plans and reports" } else { "" };
         let x = inner.x + names + 5 + 15;
         let room = inner.right().saturating_sub(x);
-        put(buf, x, line.y, room, vec![span(fit(part, room as usize), theme::SOFT)]);
+        if room > 0 {
+            put(buf, x, line.y, room, vec![span(fit(part, room as usize), theme::SOFT)]);
+        }
     }
 }
 

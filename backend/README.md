@@ -91,9 +91,11 @@ An id can be shortened to its beginning, and `last` is the latest campaign.
 | `--size`, `--rounds` | How many agents a wedge has, and how many rounds a circle debates |
 | `-w`, `--with claude,codex` | Which cohorts take part. The first one plans and reports |
 | `-t`, `--tribune` | Have a second agent check each piece of work |
-| `--worktrees` | Give each agent a git worktree of its own |
+| `--worktrees` | Give each agent a git worktree of its own (alias `--worktree`) |
 | `--budget 5` | Stop when this much has been spent, in US dollars |
 | `--json` | Print nothing but the whole result, as JSON |
+
+Global flags accepted before any subcommand: `-C` / `--dir <path>` (working folder), `--config <file>`, and `--db <file>`.
 
 The report goes to standard output and everything else to standard error, so `legatus order "…" > report.md` leaves you with the report. The exit code is 0 when the order was carried out.
 
@@ -136,8 +138,10 @@ Legatus works without any. `legatus init` writes a [file](legatus.example.toml) 
 
 | What | Where |
 | --- | --- |
-| Settings | `./legatus.toml`, or else `~/.config/legatus/legatus.toml` (on a Mac `~/Library/Application Support/legatus/legatus.toml`), or the file named with `--config` |
-| Records | `~/.local/share/legatus/legatus.db`, or `./data/legatus.db` if that exists, or the file named with `--db` |
+| Settings | `./legatus.toml`, or else `~/.config/legatus/legatus.toml` (macOS: `~/Library/Application Support/legatus/legatus.toml`; Windows: `%APPDATA%\legatus\legatus.toml`), or the file named with `--config` |
+| Records | `~/.local/share/legatus/legatus.db` (macOS: `~/Library/Application Support/legatus/legatus.db`; Windows: `%LOCALAPPDATA%\legatus\legatus.db`), or `./data/legatus.db` if that exists, or the file named with `--db` |
+
+For safety when running inside untrusted repositories, an implicitly loaded `./legatus.toml` cannot override provider binaries, base URLs, headers, custom CLI commands, extra arguments, or permission-bypass flags (`yolo`, `dangerously_skip_permissions`, etc.). Pass `--config ./legatus.toml` (or `LEGATUS_CONFIG`) explicitly to opt into those settings.
 
 | Variable | Meaning |
 | --- | --- |
@@ -177,7 +181,7 @@ When an agent fails, Legatus tries again, and then hands the job to the next coh
 legatus serve --host 127.0.0.1 --port 7700
 ```
 
-The server has no sign-in. Whoever can reach it can start agents on your machine, so keep it on `127.0.0.1`, and only run it while you need it.
+The server has no sign-in. Whoever can reach it can start agents on your machine, so keep it on `127.0.0.1`, and only run it while you need it. Cross-origin requests are disallowed by default; set `[server] cors_origins` to allow specific origins.
 
 Here a legion, wedge, circle or march is a *mission*, and a campaign in open order is a *board*.
 
@@ -191,12 +195,14 @@ Here a legion, wedge, circle or march is a *mission*, and a campaign in open ord
 | `GET` | `/api/v1/missions`, `/api/v1/missions/{id}` | List missions, or read one |
 | `POST` | `/api/v1/missions/{id}/cancel`, `/replay` | Stop a mission, or do it again |
 | `GET` | `/api/v1/missions/{id}/tasks`, `/runs`, `/events`, `/blackboard`, `/messages` | What is known about a mission |
+| `PUT` | `/api/v1/missions/{id}/blackboard/{key}` | Write a shared blackboard entry on a mission |
+| `POST` | `/api/v1/missions/{id}/messages` | Send a message to a mission's agents |
 | `GET` | `/api/v1/missions/{id}/stream`, `/ws` | Live events, as SSE or over a WebSocket |
 | `POST` | `/api/v1/boards` | Create a board and enlist agents (`?wait=true` waits until all is quiet) |
 | `GET` | `/api/v1/boards`, `/api/v1/boards/{id}` | List boards, or read one with its agents and messages |
 | `POST` | `/api/v1/boards/{id}/agents` | Enlist an agent |
 | `POST` | `/api/v1/boards/{id}/agents/{handle}/stop` | Stop an agent |
-| `POST` | `/api/v1/boards/{id}/messages` | Post a message, which wakes every agent it names |
+| `GET`, `POST` | `/api/v1/boards/{id}/messages` | List messages, or post one (`?wait=true` waits until all is quiet) |
 | `POST` | `/api/v1/boards/{id}/pause`, `/resume`, `/stop` | Halt, carry on, or stop everyone at once |
 | `GET` | `/api/v1/boards/{id}/graph`, `/api/v1/graph` | Who has written to whom, on one board or on all |
 | `GET` | `/api/v1/boards/{id}/stream`, `/ws` | Live events of a board |

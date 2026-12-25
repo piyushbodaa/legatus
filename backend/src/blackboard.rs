@@ -119,12 +119,17 @@ impl Blackboard {
                     Value::String(s) => s.clone(),
                     other => serde_json::to_string(other).unwrap_or_default(),
                 };
+                let entry_cap = if entry.key == "earlier_report" {
+                    max_chars.min(6_000)
+                } else {
+                    800
+                };
                 buf.push_str(&format!(
                     "- **{}** (v{}, by {}): {}\n",
                     entry.key,
                     entry.version,
                     entry.author,
-                    truncate(&val_str, 800)
+                    truncate(&val_str, entry_cap)
                 ));
             }
             buf.push('\n');
@@ -145,7 +150,11 @@ impl Blackboard {
         }
 
         if buf.len() > max_chars {
-            buf.truncate(max_chars);
+            let mut end = max_chars;
+            while end > 0 && !buf.is_char_boundary(end) {
+                end -= 1;
+            }
+            buf.truncate(end);
             buf.push_str("\n...[blackboard truncated]\n");
         }
         Ok(buf)
@@ -217,10 +226,19 @@ impl Blackboard {
 
 fn parse_attr(header: &str, name: &str) -> Option<String> {
     let needle = format!("{name}=\"");
-    let start = header.find(&needle)? + needle.len();
-    let rest = &header[start..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
+    let mut offset = 0;
+    while let Some(rel) = header[offset..].find(&needle) {
+        let pos = offset + rel;
+        let boundary = pos == 0 || header[..pos].ends_with(|c: char| c.is_ascii_whitespace());
+        let value_start = pos + needle.len();
+        if boundary {
+            let rest = &header[value_start..];
+            let end = rest.find('"')?;
+            return Some(rest[..end].to_string());
+        }
+        offset = value_start;
+    }
+    None
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {

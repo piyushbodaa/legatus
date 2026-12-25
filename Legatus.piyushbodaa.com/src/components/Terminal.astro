@@ -105,9 +105,9 @@ const cloth = Array.from({ length: 9 * 8 }, (_, i) => ({ x: (i % 9) + 1, y: Math
         <svg class="name" viewBox="-0.5 -0.5 84 24" role="img" aria-label="Legatus"><path d={soldiers(NAME)}></path></svg>
       </div>
       <div class="cohorts">
-        <p><span class="soft">Cohorts</span> <span class="faint">7 of 7 ready</span></p>
+        <p><span class="soft">Cohorts</span> <span class="dim">7 of 7 ready</span></p>
         <ul>
-          {cohorts.map(({ id, name }) => <li><i class={id}>●</i> {name}</li>)}
+          {cohorts.map(({ id, name }) => <li><i class={id} aria-hidden="true">●</i> {name}</li>)}
         </ul>
       </div>
       <div class="past">
@@ -117,7 +117,7 @@ const cloth = Array.from({ length: 9 * 8 }, (_, i) => ({ x: (i % 9) + 1, y: Math
           {
             campaigns.map(({ order, formation, agents, age }) => (
               <li>
-                <i class="good">✓</i> <span>{order}</span> <span class="dim">{formation}</span>
+                <i class="good" aria-hidden="true">✓</i> <span>{order}</span> <span class="dim">{formation}</span>
                 <span class="dim">{agents}</span> <span class="dim">{age}</span>
               </li>
             ))
@@ -129,32 +129,32 @@ const cloth = Array.from({ length: 9 * 8 }, (_, i) => ({ x: (i % 9) + 1, y: Math
     <div class="view" role="tabpanel" id="view-campaign" aria-labelledby="tab-campaign" hidden>
       <p class="top">
         <svg class="sign" viewBox="0 0 4 4" aria-hidden="true"><path d="M0 0h4v4h-1v-2h-2v2h-1z"></path></svg>
-        <span class="path"><span class="soft">Legatus</span> <span class="faint">›</span> <b>Let people sign in with passkeys</b></span>
+        <span class="path"><span class="soft">Legatus</span> <span class="faint" aria-hidden="true">›</span> <b>Let people sign in with passkeys</b></span>
         <span class="now">3 at work <span class="dim">14s</span></span>
       </p>
       <div class="field">
         <div class="log">
-          <p class="order"><span class="soft">❯</span> Let people sign in with passkeys</p>
+          <p class="order"><span class="soft" aria-hidden="true">❯</span> Let people sign in with passkeys</p>
           <div class="entry">
-            <p><i class="red">◆</i> <b>Plan</b> <span class="dim">4s</span></p>
+            <p><i class="red" aria-hidden="true">◆</i> <b>Plan</b> <span class="dim">4s</span></p>
             <p>
               Find where the change belongs first. Then build the server side, the interface and the tests side by side,
               and fit them together at the end.
             </p>
           </div>
           <div class="entry">
-            <p><i class="good">✓</i> <b>survey</b> <span class="claude">Claude Code</span> <span class="dim">6s</span></p>
+            <p><i class="good" aria-hidden="true">✓</i> <b>survey</b> <span class="claude">Claude Code</span> <span class="dim">6s</span></p>
             <p>The change fits next to the code that is there.</p>
           </div>
           <div class="entry">
             <p><span class="antigravity"><Tent /></span> <b>server</b> <span class="antigravity">Antigravity</span> <span class="dim">4s</span></p>
-            <p class="dim step"><i>✓</i> Read src/routes.rs</p>
-            <p class="dim step"><i>✓</i> Wrote migrations/0005_keys.sql</p>
+            <p class="dim step"><i aria-hidden="true">✓</i> Read src/routes.rs</p>
+            <p class="dim step"><i aria-hidden="true">✓</i> Wrote migrations/0005_keys.sql</p>
             <p class="shimmer">Running cargo test keys</p>
           </div>
           <div class="entry">
             <p><span class="codex"><Tent /></span> <b>interface</b> <span class="codex">Codex</span> <span class="dim">4s</span></p>
-            <p class="dim step"><i>✓</i> Edited src/ui/account.tsx (+31 −12)</p>
+            <p class="dim step"><i aria-hidden="true">✓</i> Edited src/ui/account.tsx (+31 −12)</p>
             <p class="shimmer">Running npm run check</p>
           </div>
         </div>
@@ -166,9 +166,9 @@ const cloth = Array.from({ length: 9 * 8 }, (_, i) => ({ x: (i % 9) + 1, y: Math
               return (
                 <div class:list={['rank', { chosen }]}>
                   <p>
-                    {state === 'done' && <i class="good">✓</i>}
+                    {state === 'done' && <i class="good" aria-hidden="true">✓</i>}
                     {state === 'busy' && <span class={from!.id}><Tent /></span>}
-                    {state === 'waits' && <i class="dim">·</i>}
+                    {state === 'waits' && <i class="dim" aria-hidden="true">·</i>}
                     <b class:list={{ soft: state !== 'busy' }}>{name}</b> {from && <span class:list={[from.id, { gone: state === 'done' }]}>{from.name}</span>}
                     <span class="dim time">{time}</span>
                   </p>
@@ -184,7 +184,7 @@ const cloth = Array.from({ length: 9 * 8 }, (_, i) => ({ x: (i % 9) + 1, y: Math
     <div class="view" role="tabpanel" id="view-map" aria-labelledby="tab-map" hidden>
       <p class="top">
         <svg class="sign" viewBox="0 0 4 4" aria-hidden="true"><path d="M0 0h4v4h-1v-2h-2v2h-1z"></path></svg>
-        <span class="path"><span class="soft">Legatus</span> <span class="faint">›</span> <b>Let people sign in with passkeys</b></span>
+        <span class="path"><span class="soft">Legatus</span> <span class="faint" aria-hidden="true">›</span> <b>Let people sign in with passkeys</b></span>
         <span class="now">3 at work <span class="dim">14s</span></span>
       </p>
       <div class="scroll" tabindex="0" role="group" aria-label="Who waits for whom: the plan, then survey, then server, interface and tests at the same time, then review, then the report">
@@ -226,11 +226,11 @@ const cloth = Array.from({ length: 9 * 8 }, (_, i) => ({ x: (i % 9) + 1, y: Math
     <div class="view" role="tabpanel" id="view-report" aria-labelledby="tab-report" hidden>
       <p class="top">
         <svg class="sign" viewBox="0 0 4 4" aria-hidden="true"><path d="M0 0h4v4h-1v-2h-2v2h-1z"></path></svg>
-        <span class="path"><span class="soft">Legatus</span> <span class="faint">›</span> <b>Let people sign in with passkeys</b></span>
-        <span class="now"><span class="good">✓</span> Done <span class="dim">37s</span></span>
+        <span class="path"><span class="soft">Legatus</span> <span class="faint" aria-hidden="true">›</span> <b>Let people sign in with passkeys</b></span>
+        <span class="now"><span class="good" aria-hidden="true">✓</span> Done <span class="dim">37s</span></span>
       </p>
       <div class="entry report">
-        <p><i class="red">◆</i> <b>Report</b> <span class="dim">37s</span></p>
+        <p><i class="red" aria-hidden="true">◆</i> <b>Report</b> <span class="dim">37s</span></p>
         <p>The change is in, and signing in the old way still works.</p>
         <table>
           <thead><tr><th scope="col">Part</th><th scope="col">What changed</th></tr></thead>
@@ -257,9 +257,9 @@ const cloth = Array.from({ length: 9 * 8 }, (_, i) => ({ x: (i % 9) + 1, y: Math
       <div class="foot" data-foot={views[i].id} hidden={i > 0}>
         <p class="box">
           <span class="where">
-            ~/app <span class="faint">·</span> main
+            ~/app <span class="faint" aria-hidden="true">·</span> main
           </span>
-          <span>❯</span> {typed ? <Fragment>{typed}<i class="cursor" /></Fragment> : <span class="dim">{hint}</span>}
+          <span aria-hidden="true">❯</span> {typed ? <Fragment>{typed}<i class="cursor" aria-hidden="true" /></Fragment> : <span class="dim">{hint}</span>}
           <span class="how">Legion</span>
           <span class="with">
             {cohorts.map(({ id, name }, n) => <Fragment>{n > 0 && <span class="faint">, </span>}<span class={id}>{name}</span></Fragment>)}
@@ -279,23 +279,50 @@ const cloth = Array.from({ length: 9 * 8 }, (_, i) => ({ x: (i % 9) + 1, y: Math
     const show = (chosen: HTMLButtonElement) => {
       for (const tab of tabs) {
         const on = tab === chosen;
-        const view = tab.getAttribute('aria-controls')!;
+        const view = tab.getAttribute('aria-controls');
+        if (!view) continue;
         tab.setAttribute('aria-selected', String(on));
         tab.tabIndex = on ? 0 : -1;
-        document.getElementById(view)!.hidden = !on;
-        terminal.querySelector<HTMLElement>(`[data-foot="${view.replace('view-', '')}"]`)!.hidden = !on;
+        const panel = terminal.querySelector<HTMLElement>(`#${CSS.escape(view)}`);
+        if (panel) panel.hidden = !on;
+        const footEl = terminal.querySelector<HTMLElement>(`[data-foot="${view.replace('view-', '')}"]`);
+        if (footEl) footEl.hidden = !on;
       }
     };
     for (const [i, tab] of tabs.entries()) {
       tab.addEventListener('click', () => show(tab));
       tab.addEventListener('keydown', (event) => {
-        const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
-        if (!step) return;
-        const next = tabs[(i + step + tabs.length) % tabs.length];
+        let nextIndex: number | undefined;
+        if (event.key === 'ArrowRight') nextIndex = (i + 1) % tabs.length;
+        else if (event.key === 'ArrowLeft') nextIndex = (i - 1 + tabs.length) % tabs.length;
+        else if (event.key === 'Home') nextIndex = 0;
+        else if (event.key === 'End') nextIndex = tabs.length - 1;
+        if (nextIndex === undefined) return;
+        event.preventDefault();
+        const next = tabs[nextIndex];
         show(next);
         next.focus();
       });
     }
+
+    let inView = false;
+    const syncPaused = () => {
+      terminal.classList.toggle('paused', !inView || document.hidden);
+    };
+    syncPaused();
+    if ('IntersectionObserver' in window) {
+      new IntersectionObserver(
+        (entries) => {
+          inView = entries.some((entry) => entry.isIntersecting);
+          syncPaused();
+        },
+        { threshold: 0.01 },
+      ).observe(terminal);
+    } else {
+      inView = true;
+      syncPaused();
+    }
+    document.addEventListener('visibilitychange', syncPaused);
   }
 </script>
 
@@ -305,7 +332,7 @@ const cloth = Array.from({ length: 9 * 8 }, (_, i) => ({ x: (i % 9) + 1, y: Math
     --bright: #f0ede4;
     --text: #d2d2d0;
     --soft: #9a9a98;
-    --dim: #7c7c7e;
+    --dim: #929296;
     --faint: #5a5a5e;
     --edge: #3a3a3f;
     --mars: #e5533a;
@@ -373,6 +400,7 @@ const cloth = Array.from({ length: 9 * 8 }, (_, i) => ({ x: (i % 9) + 1, y: Math
 
   [role='tablist'] {
     display: flex;
+    flex-wrap: wrap;
     gap: 0.25rem;
   }
 
@@ -505,6 +533,11 @@ const cloth = Array.from({ length: 9 * 8 }, (_, i) => ({ x: (i % 9) + 1, y: Math
     gap: 1.8rem;
   }
 
+  .log {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
   .order {
     padding: 0.1rem 0.6rem;
     background: #1b1b1c;
@@ -522,8 +555,14 @@ const cloth = Array.from({ length: 9 * 8 }, (_, i) => ({ x: (i % 9) + 1, y: Math
     align-items: baseline;
   }
 
+  .entry .step {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
   /* The sign of an entry stands in the margin. */
   .entry > p:first-child > :first-child {
+    flex: none;
     width: 1.4rem;
     margin-left: -1.4rem;
   }
@@ -604,7 +643,6 @@ const cloth = Array.from({ length: 9 * 8 }, (_, i) => ({ x: (i % 9) + 1, y: Math
   }
 
   .map .later .who { fill: var(--dim); }
-  .map .later { opacity: 0.8; }
   .picked { fill: #242425; }
 
   .roads path {
@@ -731,6 +769,12 @@ const cloth = Array.from({ length: 9 * 8 }, (_, i) => ({ x: (i % 9) + 1, y: Math
       color: transparent;
       animation: light 2.4s linear infinite;
     }
+
+    .terminal.paused .flag rect,
+    .terminal.paused .shimmer,
+    .terminal.paused :global(circle) {
+      animation-play-state: paused;
+    }
   }
 
   @keyframes fold {
@@ -773,7 +817,7 @@ const cloth = Array.from({ length: 9 * 8 }, (_, i) => ({ x: (i % 9) + 1, y: Math
     }
 
     [role='tab'] {
-      padding: 0.35rem 0.6rem;
+      padding: 0.3rem 0.5rem;
     }
 
     .camp,
@@ -795,7 +839,8 @@ const cloth = Array.from({ length: 9 * 8 }, (_, i) => ({ x: (i % 9) + 1, y: Math
 
     .cohorts ul {
       display: grid;
-      grid-template-columns: 1fr 1fr;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      column-gap: 0.75rem;
     }
 
     .past li {

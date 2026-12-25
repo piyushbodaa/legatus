@@ -28,7 +28,16 @@ impl OpenCodeCliBackend {
 /// Reads one line of `opencode run --format json`.
 pub fn parse_opencode_line(line: &str) -> Option<CliEvent> {
     let val: Value = serde_json::from_str(line.trim()).ok().filter(Value::is_object)?;
-    let string = |v: Option<&Value>| v.and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from);
+    let string = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+    };
+    let delta_string = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
     let part = val.get("part").unwrap_or(&Value::Null);
     let mut ev = CliEvent {
         session_id: string(val.get("sessionID")),
@@ -36,18 +45,28 @@ pub fn parse_opencode_line(line: &str) -> Option<CliEvent> {
     };
 
     match val.get("type").and_then(Value::as_str).unwrap_or("") {
-        "text" => ev.text = string(part.get("text")).map(Text::Whole),
-        "reasoning" => ev.thinking = Some(string(part.get("text")).unwrap_or_default()),
+        "text" => ev.text = delta_string(part.get("text")).map(Text::Whole),
+        "reasoning" => ev.thinking = Some(delta_string(part.get("text")).unwrap_or_default()),
         "tool_use" => {
             let state = part.get("state").unwrap_or(&Value::Null);
             let status = state.get("status").and_then(Value::as_str).unwrap_or("");
             let name = string(part.get("tool")).unwrap_or_else(|| "tool".into());
+            let is_run = tool::ToolKind::of(&name) == tool::ToolKind::Run;
+            let exit_ok = !is_run
+                || state
+                    .pointer("/metadata/metadata/exit")
+                    .or_else(|| state.pointer("/metadata/exit"))
+                    .or_else(|| state.pointer("/metadata/exitCode"))
+                    .or_else(|| state.pointer("/metadata/exit_code"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    == 0;
             ev.tools.push(ToolEvent {
                 id: string(part.get("id").or_else(|| part.get("callID"))).unwrap_or_else(|| name.clone()),
                 summary: tool::summarize(&name, state.get("input").unwrap_or(&Value::Null)),
                 name,
                 done: matches!(status, "completed" | "error").then(|| ToolDone {
-                    ok: status == "completed",
+                    ok: status == "completed" && exit_ok,
                     output: tool::output_text(
                         state.get("output").or_else(|| state.get("error")).unwrap_or(&Value::Null),
                     ),
@@ -103,11 +122,10 @@ impl ModelBackend for OpenCodeCliBackend {
         if self.config.yolo || self.config.dangerously_skip_permissions {
             cmd.arg("--auto");
         }
-        if req.use_worktree.unwrap_or(self.config.use_worktree) {
-            cmd.arg("--worktree");
-        }
         if let Some(session) = &req.resume_session_id {
-            cmd.arg("--session").arg(session);
+            cmd.arg("--session").arg(cli::valid_session_id(session)?);
+        } else if req.use_worktree.unwrap_or(self.config.use_worktree) {
+            cmd.arg("--worktree");
         }
         cmd.args(&self.config.extra_args);
         if let Some(dir) = &req.working_dir {
@@ -123,6 +141,7 @@ impl ModelBackend for OpenCodeCliBackend {
             model,
             answer_file: None,
             prefer_last_message: true,
+            temp_files: Vec::new(),
         }
         .run(&req)
         .await

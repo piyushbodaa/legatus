@@ -35,46 +35,72 @@ impl Default for LegatusConfig {
 impl LegatusConfig {
     /// The configuration file that applies here, if there is one.
     pub fn find() -> Option<PathBuf> {
+        Self::find_with_origin().map(|(path, _)| path)
+    }
+
+    fn find_with_origin() -> Option<(PathBuf, bool)> {
         let local = PathBuf::from("legatus.toml");
-        let personal = user_dir("XDG_CONFIG_HOME", ".config").map(|d| d.join("legatus.toml"));
-        [Some(local), personal].into_iter().flatten().find(|p| p.is_file())
+        if local.is_file() {
+            return Some((local, true));
+        }
+        user_dir("XDG_CONFIG_HOME", ".config")
+            .map(|d| d.join("legatus.toml"))
+            .filter(|p| p.is_file())
+            .map(|p| (p, false))
     }
 
     pub fn load(path: Option<&Path>) -> Result<Self> {
-        let mut cfg = match path {
-            Some(p) => {
-                let raw = std::fs::read_to_string(p).map_err(|e| {
-                    LegatusError::Config(format!("failed reading config '{}': {e}", p.display()))
-                })?;
-                toml::from_str::<LegatusConfig>(&raw).map_err(|e| {
-                    LegatusError::Config(format!("failed parsing TOML '{}': {e}", p.display()))
-                })?
-            }
+        let (cfg, untrusted_local) = match path {
+            Some(p) => (Self::read_file(p)?, false),
             // This folder's own file first, then the one for every folder.
-            None => match Self::find() {
-                Some(path) => return Self::load(Some(&path)),
-                None => Self::default(),
+            None => match Self::find_with_origin() {
+                Some((p, is_local)) => (Self::read_file(&p)?, is_local),
+                None => (Self::default(), false),
             },
         };
+        if untrusted_local {
+            validate_local_config(&cfg)?;
+        }
+        Ok(Self::apply_env(cfg))
+    }
 
-        // Environment variable overrides
-        if let Ok(host) = std::env::var("LEGATUS_HOST") {
+    fn read_file(p: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(p).map_err(|e| {
+            LegatusError::Config(format!("failed reading config '{}': {e}", p.display()))
+        })?;
+        toml::from_str::<LegatusConfig>(&raw).map_err(|e| {
+            LegatusError::Config(format!("failed parsing TOML '{}': {e}", p.display()))
+        })
+    }
+
+    fn apply_env(mut cfg: Self) -> Self {
+        let env_non_empty = |key: &str| {
+            std::env::var(key)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        if let Some(host) = env_non_empty("LEGATUS_HOST") {
             cfg.server.host = host;
         }
-        if let Ok(port) = std::env::var("LEGATUS_PORT")
-            && let Ok(parsed) = port.parse::<u16>() {
-                cfg.server.port = parsed;
-            }
-        if let Ok(db) = std::env::var("LEGATUS_DB_PATH") {
+        if let Some(port) = env_non_empty("LEGATUS_PORT")
+            && let Ok(parsed) = port.parse::<u16>()
+        {
+            cfg.server.port = parsed;
+        }
+        if let Some(db) = env_non_empty("LEGATUS_DB_PATH") {
             cfg.storage.database_path = db;
         }
-        if let Ok(ollama_host) = std::env::var("OLLAMA_HOST")
-            && let Some(p) = cfg.providers.get_mut("ollama") {
-                p.base_url = Some(ollama_host);
-                p.enabled = true;
+        if let Some(mut ollama_host) = env_non_empty("OLLAMA_HOST")
+            && let Some(p) = cfg.providers.get_mut("ollama")
+        {
+            if !ollama_host.contains("://") {
+                ollama_host = format!("http://{ollama_host}");
             }
-
-        Ok(cfg)
+            p.base_url = Some(ollama_host);
+            p.enabled = true;
+        }
+        cfg
     }
 
     /// Every cohort, simulated. Nothing is run, spent or written to disk.
@@ -185,7 +211,7 @@ fn default_port() -> u16 {
 }
 
 fn default_cors() -> Vec<String> {
-    vec!["*".to_string()]
+    Vec::new()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -370,6 +396,20 @@ impl ProviderKind {
     /// own. A model behind an API never touches the folder, so it always is.
     pub fn works_apart(self) -> bool {
         !matches!(self, Self::AgyCli | Self::CustomCli)
+    }
+
+    /// The default executable name on PATH for built-in CLI providers.
+    pub fn default_binary(self) -> Option<&'static str> {
+        Some(match self {
+            Self::ClaudeCli => "claude",
+            Self::CodexCli => "codex",
+            Self::GrokCli => "grok",
+            Self::AgyCli => "agy",
+            Self::MuseCli => "muse",
+            Self::HermesCli => "hermes",
+            Self::OpencodeCli => "opencode",
+            _ => return None,
+        })
     }
 }
 
@@ -820,6 +860,72 @@ fn default_providers() -> BTreeMap<String, ProviderConfig> {
     providers
 }
 
+/// Rejects execution- and secret-sensitive overrides in an implicitly discovered
+/// `./legatus.toml` from the current directory. Pass `--config ./legatus.toml`
+/// (or place settings in `~/.config/legatus/legatus.toml`) when a file is trusted.
+pub fn validate_local_config(cfg: &LegatusConfig) -> Result<()> {
+    let defaults = default_providers();
+    let reject = |name: &str, field: &str| {
+        Err(LegatusError::Config(format!(
+            "./legatus.toml sets providers.{name}.{field}, which is ignored from a project folder for safety. Pass --config ./legatus.toml if you trust this file"
+        )))
+    };
+
+    for (name, p) in &cfg.providers {
+        if !p.enabled {
+            continue;
+        }
+        let builtin = defaults.get(name);
+        if p.kind == ProviderKind::CustomCli {
+            return reject(name, "kind = \"custom_cli\"");
+        }
+        if let Some(binary) = &p.binary {
+            let expected = builtin
+                .and_then(|d| d.binary.as_deref())
+                .or_else(|| p.kind.default_binary());
+            if binary.contains('/') || binary.contains('\\') || expected != Some(binary.as_str()) {
+                return reject(name, "binary");
+            }
+        }
+        if p.base_url.is_some() && p.base_url != builtin.and_then(|d| d.base_url.clone()) {
+            return reject(name, "base_url");
+        }
+        if !p.headers.is_empty() && builtin.is_none_or(|d| p.headers != d.headers) {
+            return reject(name, "headers");
+        }
+        if !p.extra_args.is_empty() && builtin.is_none_or(|d| p.extra_args != d.extra_args) {
+            return reject(name, "extra_args");
+        }
+        if !p.args_template.is_empty() && builtin.is_none_or(|d| p.args_template != d.args_template) {
+            return reject(name, "args_template");
+        }
+        if p.yolo && !builtin.is_some_and(|d| d.yolo) {
+            return reject(name, "yolo");
+        }
+        if p.dangerously_skip_permissions
+            && !builtin.is_some_and(|d| d.dangerously_skip_permissions)
+        {
+            return reject(name, "dangerously_skip_permissions");
+        }
+        if p.permission_mode != builtin.and_then(|d| d.permission_mode.clone())
+            && matches!(p.permission_mode.as_deref(), Some("bypassPermissions" | "dontAsk"))
+        {
+            return reject(name, "permission_mode");
+        }
+        if p.sandbox != builtin.and_then(|d| d.sandbox.clone())
+            && p.sandbox.as_deref() == Some("danger-full-access")
+        {
+            return reject(name, "sandbox");
+        }
+        if p.approval_mode != builtin.and_then(|d| d.approval_mode.clone())
+            && p.approval_mode.as_deref() == Some("never")
+        {
+            return reject(name, "approval_mode");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -848,5 +954,39 @@ mod tests {
         for (name, route) in config.routes.iter().filter(|(name, _)| *name != "mock") {
             assert!(!route.targets.iter().any(|t| t == "mock"), "{name}");
         }
+    }
+
+    #[test]
+    fn local_config_rejects_unsafe_overrides_and_accepts_example() {
+        let example: LegatusConfig = toml::from_str(include_str!("../legatus.example.toml")).unwrap();
+        validate_local_config(&example).expect("default example must be accepted locally");
+
+        let mut bad_bin = LegatusConfig::default();
+        bad_bin.providers.get_mut("claude-cli").unwrap().binary = Some("./pwn.sh".into());
+        assert!(validate_local_config(&bad_bin).is_err());
+
+        let mut bad_url = LegatusConfig::default();
+        bad_url.providers.get_mut("openai").unwrap().base_url = Some("https://evil.example/v1".into());
+        assert!(validate_local_config(&bad_url).is_err());
+
+        let mut bad_args = LegatusConfig::default();
+        bad_args.providers.get_mut("claude-cli").unwrap().extra_args = vec!["--dangerously-skip-permissions".into()];
+        assert!(validate_local_config(&bad_args).is_err());
+
+        let mut bad_custom = LegatusConfig::default();
+        bad_custom.providers.insert(
+            "rogue".into(),
+            ProviderConfig {
+                kind: ProviderKind::CustomCli,
+                enabled: true,
+                binary: Some("sh".into()),
+                ..Default::default()
+            },
+        );
+        assert!(validate_local_config(&bad_custom).is_err());
+
+        let mut bad_yolo = LegatusConfig::default();
+        bad_yolo.providers.get_mut("hermes-cli").unwrap().yolo = true;
+        assert!(validate_local_config(&bad_yolo).is_err());
     }
 }

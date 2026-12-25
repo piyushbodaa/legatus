@@ -165,6 +165,9 @@ pub struct App {
     /// An order is on its way, or a campaign is being read.
     sending: Option<String>,
     opening: usize,
+    open_seq: u64,
+    reloading: bool,
+    finished_missions: HashSet<String>,
     early: Vec<(SwarmEvent, Extra)>,
     camp_stale: bool,
     camp_asked: Instant,
@@ -230,6 +233,9 @@ impl App {
             notice: None,
             sending: None,
             opening: 0,
+            open_seq: 0,
+            reloading: false,
+            finished_missions: HashSet::new(),
             early: Vec::new(),
             camp_stale: false,
             camp_asked: now,
@@ -398,9 +404,15 @@ impl App {
     /// When the screen has to be drawn again without anything happening.
     pub fn next_frame(&self) -> Option<Duration> {
         let camp = self.view == View::Camp;
+        let scroll_moving = match self.view {
+            View::Campaign if !self.map => self.log.is_moving(),
+            View::Agent => self.transcript.is_moving(),
+            _ => false,
+        };
+        let notice_fading = self.notice.as_ref().is_some_and(|n| progress(n.2, self.now, 160) < 1.0);
         let moving = self.motion
-            && (self.log.is_moving()
-                || self.transcript.is_moving()
+            && (scroll_moving
+                || notice_fading
                 || progress(self.shown, self.now, 200) < 1.0
                 || (camp && (self.legion.is_moving(self.now) || self.wind() > 0.0)));
         if moving {
@@ -463,9 +475,12 @@ impl App {
             Msg::Event(event) => self.event(event.0, event.1),
             Msg::Missed => {
                 self.camp_stale = true;
-                if let Some(c) = &self.campaign {
+                if let Some(c) = &self.campaign
+                    && !self.reloading
+                {
+                    self.reloading = true;
                     self.opening += 1;
-                    self.feed.open(c.id.clone(), c.is_board);
+                    self.feed.open(c.id.clone(), c.is_board, self.open_seq);
                 }
             }
             Msg::Camp(camp) => {
@@ -474,11 +489,22 @@ impl App {
                 self.camp = camp;
                 self.camp_read = true;
             }
-            Msg::Opened(campaign) => self.show(*campaign),
+            Msg::Opened(seq, campaign) => self.show(seq, *campaign),
+            Msg::Notes(notes) => {
+                if notes.is_empty() {
+                    self.say(Tone::Quiet, "Nobody has written anything down.");
+                } else {
+                    self.sheet = Some(Sheet::Notes(notes));
+                }
+            }
             Msg::Sent => self.sending = None,
             Msg::Failed(job, why) => {
                 if matches!(job, Job::Open | Job::Start) {
                     self.opening = self.opening.saturating_sub(1);
+                    self.reloading = false;
+                    if self.opening == 0 {
+                        self.early.clear();
+                    }
                 }
                 // Nothing is lost when an order cannot be sent.
                 if matches!(job, Job::Send | Job::Start)
@@ -551,16 +577,27 @@ impl App {
     }
 
     fn finished(&mut self, campaign: &str, mission: &str, title: &str, how: SwarmEventKind) {
+        if !self.finished_missions.insert(mission.to_string()) {
+            return;
+        }
         let done = how == SwarmEventKind::MissionCompleted;
         let waiting = self.queue.get_mut(campaign).filter(|q| !q.is_empty()).map(|q| q.remove(0));
         if let Some((order, standing)) = waiting {
             if done {
-                self.feed.send(order, standing, None, Target::FollowUp { mission: mission.into() });
+                self.sending = Some(order.clone());
+                self.feed.send(
+                    order,
+                    standing,
+                    None,
+                    Target::FollowUp { mission: mission.into() },
+                    self.open_seq,
+                );
                 return;
             }
             // It was meant to follow something that did not happen.
             self.queue.remove(campaign);
-            if self.editor.is_empty() {
+            let shown = self.view != View::Camp && self.campaign.as_ref().is_some_and(|c| c.id == campaign);
+            if shown && self.editor.is_empty() {
                 self.editor.set(order);
             }
         }
@@ -582,8 +619,15 @@ impl App {
         }
     }
 
-    fn show(&mut self, mut campaign: Campaign) {
+    fn show(&mut self, seq: u64, mut campaign: Campaign) {
         self.opening = self.opening.saturating_sub(1);
+        self.reloading = false;
+        if seq != self.open_seq {
+            if self.opening == 0 {
+                self.early.clear();
+            }
+            return;
+        }
         for (event, extra) in &self.early {
             if campaign.covers(event) && !campaign.knows(event) {
                 campaign.apply(event, extra);
@@ -595,17 +639,38 @@ impl App {
         self.sending = None;
         self.unread.remove(&campaign.id);
         let again = self.view != View::Camp && self.campaign.as_ref().is_some_and(|c| c.id == campaign.id);
-        // What an agent was writing is not stored, so it is carried over.
+        // What an agent was writing is not stored, so it is carried over only if it is still working.
         if let (true, Some(old)) = (again, self.campaign.take()) {
             for agent in &mut campaign.agents {
-                if let Some(before) = old.agents.iter().find(|a| a.id == agent.id && a.live.len() > agent.live.len()) {
+                if agent.state.is_busy()
+                    && let Some(before) = old.agents.iter().find(|a| a.id == agent.id && a.live.len() > agent.live.len())
+                {
                     agent.live = before.live.clone();
                     agent.flow = before.flow.clone();
                 }
             }
         }
+        let trigger_finished = if again && !campaign.is_board && !campaign.phase.is_open() {
+            let how = match campaign.phase {
+                Phase::Done => Some(SwarmEventKind::MissionCompleted),
+                Phase::Failed => Some(SwarmEventKind::MissionFailed),
+                Phase::Recalled => Some(SwarmEventKind::MissionCancelled),
+                _ => None,
+            };
+            how.map(|h| (campaign.id.clone(), campaign.mission.clone(), campaign.title.clone(), h))
+        } else {
+            None
+        };
+        let agent_count = campaign.agents.len();
         self.campaign = Some(campaign);
-        if !again {
+        if again {
+            self.log.invalidate();
+            self.transcript.invalidate();
+            self.agent = self.agent.min(agent_count.saturating_sub(1));
+            let steps_len = self.chosen_agent().map_or(0, |a| a.steps.len());
+            self.step = self.step.filter(|&s| s < steps_len);
+            self.opened.retain(|&s| s < steps_len);
+        } else {
             self.view = View::Campaign;
             self.map = false;
             self.held = false;
@@ -614,6 +679,9 @@ impl App {
             self.enter();
         }
         self.follow();
+        if let Some((cid, mid, title, how)) = trigger_finished {
+            self.finished(&cid, &mid, &title, how);
+        }
     }
 
     /// Something else is on screen now.
@@ -621,6 +689,9 @@ impl App {
         self.shown = self.now;
         self.menu_at = 0;
         self.step = None;
+        self.places.rows.clear();
+        self.log.snap();
+        self.transcript.snap();
     }
 
     pub fn say(&mut self, tone: Tone, text: impl Into<String>) {
@@ -629,8 +700,10 @@ impl App {
 
     /// Read a campaign, and show it when it is there.
     pub fn open(&mut self, id: String, is_board: bool) {
+        self.open_seq += 1;
+        self.reloading = false;
         self.opening += 1;
-        self.feed.open(id, is_board);
+        self.feed.open(id, is_board, self.open_seq);
     }
 
     /// The terminal is ours again. Somebody may have worked with an agent in the meantime.
@@ -658,7 +731,8 @@ impl App {
             Event::Paste(text) => {
                 self.last_input = self.now;
                 if self.sheet.is_none() {
-                    self.write(&text.replace("\r\n", "\n").replace('\r', "\n"));
+                    let clean = crate::tui::text::plain(&text.replace("\r\n", "\n").replace('\r', "\n"));
+                    self.write(&clean);
                 }
             }
             Event::Mouse(mouse) => self.mouse(mouse),
@@ -726,12 +800,12 @@ impl App {
             KeyCode::PageDown if self.view == View::Camp => self.roam(10),
             KeyCode::Home if self.view == View::Camp && self.editor.is_empty() => self.roam(isize::MIN),
             KeyCode::End if self.view == View::Camp && self.editor.is_empty() => self.roam(isize::MAX),
-            KeyCode::PageUp => self.scroll().page(true),
-            KeyCode::PageDown => self.scroll().page(false),
-            KeyCode::Home if control || self.editor.is_empty() => self.scroll().go_to_start(),
-            KeyCode::End if control || self.editor.is_empty() => self.scroll().go_to_end(),
-            KeyCode::Up if control || shift => self.scroll().by(1),
-            KeyCode::Down if control || shift => self.scroll().by(-1),
+            KeyCode::PageUp if self.has_scroll() => self.scroll().page(true),
+            KeyCode::PageDown if self.has_scroll() => self.scroll().page(false),
+            KeyCode::Home if (control || self.editor.is_empty()) && self.has_scroll() => self.scroll().go_to_start(),
+            KeyCode::End if (control || self.editor.is_empty()) && self.has_scroll() => self.scroll().go_to_end(),
+            KeyCode::Up if (control || shift) && self.has_scroll() => self.scroll().by(1),
+            KeyCode::Down if (control || shift) && self.has_scroll() => self.scroll().by(-1),
 
             KeyCode::Enter if alt || shift => self.write("\n"),
             KeyCode::Char('j') if control => self.write("\n"),
@@ -756,12 +830,15 @@ impl App {
             KeyCode::Char('b') if control => self.editor.left(),
             KeyCode::Char('f') if control => self.editor.right(),
 
-            KeyCode::Backspace | KeyCode::Char('w' | 'h' | 'u' | 'k') | KeyCode::Delete
-                if control || alt || matches!(key.code, KeyCode::Backspace | KeyCode::Delete) =>
+            KeyCode::Backspace
+            | KeyCode::Delete
+            | KeyCode::Char('w' | 'h' | 'u' | 'k')
+                if (control && !alt) || matches!(key.code, KeyCode::Backspace | KeyCode::Delete) =>
             {
                 match key.code {
                     KeyCode::Backspace if alt || control => self.editor.delete_word(),
-                    KeyCode::Char('w' | 'h') => self.editor.delete_word(),
+                    KeyCode::Char('w') => self.editor.delete_word(),
+                    KeyCode::Char('h') => self.editor.backspace(),
                     KeyCode::Char('u') => self.editor.delete_to_start(),
                     KeyCode::Char('k') => self.editor.delete_to_end(),
                     KeyCode::Delete => self.editor.delete(),
@@ -843,6 +920,10 @@ impl App {
         }
     }
 
+    fn has_scroll(&self) -> bool {
+        self.view == View::Agent || (self.view == View::Campaign && !self.map)
+    }
+
     fn scroll(&mut self) -> &mut Scroll {
         if self.view == View::Agent { &mut self.transcript } else { &mut self.log }
     }
@@ -886,11 +967,13 @@ impl App {
     }
 
     fn go_to_camp(&mut self) {
+        self.open_seq += 1;
+        self.reloading = false;
         self.view = View::Camp;
         let here = self.campaign.take().map(|c| c.id);
         self.picked = here.and_then(|id| self.camp.iter().position(|c| c.id == id));
         self.camp_stale = true;
-        self.camp_asked = self.now - CAMP_PAUSE;
+        self.camp_asked = self.now.checked_sub(CAMP_PAUSE).unwrap_or(self.now);
         self.enter();
     }
 
@@ -966,11 +1049,15 @@ impl App {
 
     /// Bring what the chosen agent reported into view.
     fn show_dispatch(&mut self) {
+        if self.map {
+            return;
+        }
         let Some(campaign) = &self.campaign else { return };
         use crate::tui::model::Entry;
+        let is_commander = campaign.agents.get(self.agent).is_some_and(|a| a.commands);
         let at = campaign.log.iter().rposition(|l| match &l.entry {
             Entry::Dispatch { agent, .. } | Entry::Report { agent, .. } => *agent == self.agent,
-            Entry::Plan { .. } => campaign.agents[self.agent].commands,
+            Entry::Plan { .. } => is_commander,
             _ => false,
         });
         match at {
@@ -1083,11 +1170,13 @@ impl App {
         }
         self.held = false;
         if matches!(target, Target::New) {
+            self.open_seq += 1;
+            self.reloading = false;
             self.opening += 1;
         }
         let folder = matches!(target, Target::New).then(|| self.folder.display().to_string());
         self.sending = Some(text.clone());
-        self.feed.send(text, self.standing.clone(), folder, target);
+        self.feed.send(text, self.standing.clone(), folder, target, self.open_seq);
     }
 
     /// Remember an order, to find it again with the arrows.
@@ -1277,9 +1366,11 @@ impl App {
             "march" if argument.is_empty() => self.say(Tone::Warn, "Name the file with the plan, such as /march plan.json"),
             "march" => {
                 let file = self.folder.join(argument);
+                self.open_seq += 1;
+                self.reloading = false;
                 self.opening += 1;
                 self.sending = Some(format!("/march {argument}"));
-                self.feed.march(file, self.standing.clone(), Some(self.folder.display().to_string()));
+                self.feed.march(file, self.standing.clone(), Some(self.folder.display().to_string()), self.open_seq);
             }
             "recall" => self.recall(),
             "map" => self.toggle_map(),
@@ -1323,26 +1414,27 @@ impl App {
 
     fn read_notes(&mut self) {
         let Some(campaign) = &self.campaign else { return };
-        let id = if campaign.is_board { &campaign.id } else { &campaign.mission };
-        let notes: Vec<(String, String, String)> = self
-            .feed
-            .engine
-            .store
-            .list_blackboard(id)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|n| (n.key, n.author, n.value.as_str().map_or_else(|| n.value.to_string(), String::from)))
-            .collect();
-        if notes.is_empty() {
-            self.say(Tone::Quiet, "Nobody has written anything down.");
-        } else {
-            self.sheet = Some(Sheet::Notes(notes));
-        }
+        let id = if campaign.is_board { campaign.id.clone() } else { campaign.mission.clone() };
+        self.feed.notes(id);
     }
 
     // ---- Mouse -------------------------------------------------------------------------
 
     fn mouse(&mut self, mouse: MouseEvent) {
+        if self.sheet.is_some() {
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                self.last_input = self.now;
+                self.sheet = None;
+            }
+            return;
+        }
+        if self.menu().is_some() {
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                self.last_input = self.now;
+                self.menu_closed = true;
+            }
+            return;
+        }
         let (x, y) = (mouse.column, mouse.row);
         let hit = |app: &Self| {
             let inside = |r: &Rect| (r.x..r.right()).contains(&x) && (r.y..r.bottom()).contains(&y);
@@ -1351,9 +1443,8 @@ impl App {
         match mouse.kind {
             MouseEventKind::ScrollUp if self.view == View::Camp => self.roam(-1),
             MouseEventKind::ScrollDown if self.view == View::Camp => self.roam(1),
-            MouseEventKind::ScrollUp => self.scroll().by(3),
-            MouseEventKind::ScrollDown => self.scroll().by(-3),
-            MouseEventKind::Down(MouseButton::Left) if self.sheet.is_some() => self.sheet = None,
+            MouseEventKind::ScrollUp if self.has_scroll() => self.scroll().by(3),
+            MouseEventKind::ScrollDown if self.has_scroll() => self.scroll().by(-3),
             MouseEventKind::Down(MouseButton::Left) => {
                 self.last_input = self.now;
                 match hit(self) {

@@ -103,7 +103,10 @@ fn test_codex_cli_jsonl_parser() {
 
     let turn_done = r#"{"type":"turn.completed","usage":{"input_tokens":2048,"cached_input_tokens":512,"output_tokens":384}}"#;
     let ev = parse_codex_jsonl_line(turn_done).expect("should parse turn.completed");
-    let u = total(ev.usage);
+    let u = match ev.usage {
+        Some(Usage::Step(step)) => step,
+        other => panic!("expected a step, got {other:?}"),
+    };
     assert_eq!(u.input_tokens, 2048);
     assert_eq!(u.cached_tokens, 512);
     assert_eq!(u.output_tokens, 384);
@@ -940,4 +943,119 @@ async fn nobody_works_in_your_folder_if_you_asked_for_worktrees() {
     assert_eq!(detail.mission.status, MissionStatus::Failed);
     let why = detail.mission.error.unwrap_or_default();
     assert!(why.contains("cannot work in a worktree"), "{why}");
+}
+
+#[test]
+fn circuit_breaker_releases_half_open_probe_on_drop() {
+    use legatus::config::CircuitBreakerConfig;
+    use legatus::router::circuit_breaker::{CircuitBreaker, CircuitState};
+    let cb = CircuitBreaker::new(CircuitBreakerConfig {
+        failure_threshold: 1,
+        cooldown_secs: 0,
+        half_open_max_probes: 1,
+    });
+    cb.record_failure();
+    assert_eq!(cb.snapshot().state, CircuitState::HalfOpen);
+    {
+        let probe = cb.acquire_probe().expect("probe slot should be granted after cooldown");
+        assert!(cb.acquire_probe().is_none(), "second concurrent probe must be blocked");
+        drop(probe);
+    }
+    let mut probe = cb.acquire_probe().expect("probe slot must be released when dropped on cancel/abort");
+    probe.record_success();
+    assert_eq!(cb.snapshot().state, CircuitState::Closed);
+}
+
+#[tokio::test]
+async fn list_campaigns_groups_follow_ups_before_applying_limit() {
+    let engine = OrchestratorEngine::new(LegatusConfig::mock_only(":memory:")).expect("engine init");
+    let first = engine
+        .run_mission_blocking(base_request("Campaign A order 1", Topology::Swarm))
+        .await
+        .unwrap();
+    let follow = engine
+        .follow_up(&first.mission.id, base_request("Campaign A order 2", Topology::Swarm))
+        .unwrap();
+    engine.run_mission_blocking(follow).await.unwrap();
+
+    let second = engine
+        .run_mission_blocking(base_request("Campaign B order 1", Topology::Swarm))
+        .await
+        .unwrap();
+
+    let all = engine.store.list_campaigns(2).unwrap();
+    assert_eq!(all.len(), 2, "must return 2 distinct campaigns, not drop Campaign A behind its follow-up");
+    assert_eq!(all[0].id, second.mission.id);
+    assert_eq!(all[1].id, first.mission.id);
+    assert_eq!(all[1].orders, 2);
+}
+
+#[test]
+fn blackboard_render_context_handles_multibyte_utf8_truncation() {
+    let engine = OrchestratorEngine::new(LegatusConfig::mock_only(":memory:")).expect("engine init");
+    let mission = legatus::models::Mission {
+        id: "m-utf8".into(),
+        title: "UTF-8 test".into(),
+        objective: "Test".into(),
+        topology: Topology::Legion,
+        status: MissionStatus::Running,
+        working_dir: None,
+        commander_route: "mock".into(),
+        worker_route: "mock".into(),
+        critic_route: Some("mock".into()),
+        max_concurrency: 1,
+        enable_critic: false,
+        max_revisions: 0,
+        max_budget_usd: 0.0,
+        final_output: None,
+        error: None,
+        usage: UsageStats::default(),
+        config_json: Value::Null,
+        created_at: chrono::Utc::now(),
+        started_at: None,
+        completed_at: None,
+    };
+    engine.store.insert_mission(&mission).unwrap();
+    let big = "漢".repeat(1200);
+    engine.blackboard.set("m-utf8", "notes", json!(big), "scout").unwrap();
+    let rendered = engine.blackboard.render_context("m-utf8", "worker", 2000).unwrap();
+    assert!(rendered.contains("notes"));
+    assert!(rendered.contains("truncated"));
+}
+
+#[test]
+fn opencode_parser_reports_error_reasoning_and_nonzero_shell_exit() {
+    use legatus::providers::opencode_cli::parse_opencode_line;
+    let err = r#"{"type":"error","sessionID":"s1","error":{"name":"APIError","data":{"message":"quota exceeded"}}}"#;
+    let ev = parse_opencode_line(err).expect("parse error");
+    assert_eq!(ev.error.as_deref(), Some("quota exceeded"));
+
+    let reason = r#"{"type":"reasoning","sessionID":"s1","part":{"text":"checking lockfile"}}"#;
+    let ev = parse_opencode_line(reason).expect("parse reasoning");
+    assert_eq!(ev.thinking.as_deref(), Some("checking lockfile"));
+
+    let failed_shell = r#"{"type":"tool_use","sessionID":"s1","part":{"id":"t1","tool":"bash","state":{"status":"completed","input":{"command":"false"},"output":"failed","metadata":{"exit":1}}}}"#;
+    let ev = parse_opencode_line(failed_shell).expect("parse failed shell");
+    let done = ev.tools[0].done.as_ref().expect("tool done");
+    assert!(!done.ok, "non-zero shell exit code must mark Run tool as failed");
+}
+
+#[tokio::test]
+async fn council_inherits_mission_worktree_setting() {
+    let mut config = LegatusConfig::mock_only(":memory:");
+    let mut custom = config.providers["mock"].clone();
+    custom.kind = ProviderKind::CustomCli;
+    custom.binary = Some("cat".into());
+    config.providers.insert("no-wt".into(), custom);
+    let engine = OrchestratorEngine::new(config).expect("engine init");
+
+    let mut req = base_request("Debate with worktrees", Topology::Council);
+    req.use_worktree = Some(true);
+    req.worker_route = Some("no-wt".into());
+    let detail = engine.run_mission_blocking(req).await.unwrap();
+    assert_eq!(
+        detail.mission.status,
+        MissionStatus::Failed,
+        "Council seats must inherit mission use_worktree instead of overriding it with Some(false)"
+    );
 }

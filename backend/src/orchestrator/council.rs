@@ -34,7 +34,7 @@ pub async fn run_council(
                 model_override: None,
                 task_prompt: None,
                 working_dir: mission.working_dir.clone(),
-                use_worktree: Some(false),
+                use_worktree: None,
             },
             AgentSpec {
                 name: "skeptic".into(),
@@ -47,7 +47,7 @@ pub async fn run_council(
                 model_override: None,
                 task_prompt: None,
                 working_dir: mission.working_dir.clone(),
-                use_worktree: Some(false),
+                use_worktree: None,
             },
             AgentSpec {
                 name: "pragmatist".into(),
@@ -60,7 +60,7 @@ pub async fn run_council(
                 model_override: None,
                 task_prompt: None,
                 working_dir: mission.working_dir.clone(),
-                use_worktree: Some(false),
+                use_worktree: None,
             },
         ]
     };

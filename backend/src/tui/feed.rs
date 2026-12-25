@@ -24,7 +24,9 @@ pub enum Msg {
     Missed,
     Camp(Vec<CampaignSummary>),
     /// A campaign was read, or an order was accepted and this is its campaign.
-    Opened(Box<Campaign>),
+    Opened(u64, Box<Campaign>),
+    /// Blackboard notes fetched asynchronously for `/notes`.
+    Notes(Vec<(String, String, String)>),
     /// An order went out to a campaign that is on screen already.
     Sent,
     Failed(Job, String),
@@ -74,8 +76,16 @@ impl Feed {
             loop {
                 let msg = match events.recv().await {
                     Ok(event) => {
-                        let extra = listener.extra(&event);
-                        Msg::Event(Box::new((event, extra)))
+                        let fetcher = listener.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            let extra = fetcher.extra(&event);
+                            (event, extra)
+                        })
+                        .await
+                        {
+                            Ok(pair) => Msg::Event(Box::new(pair)),
+                            Err(_) => Msg::Missed,
+                        }
                     }
                     Err(RecvError::Lagged(_)) => Msg::Missed,
                     Err(RecvError::Closed) => return,
@@ -133,12 +143,25 @@ impl Feed {
         self.work(Job::Other, |feed| Ok(Some(Msg::Camp(feed.engine.store.list_campaigns(200)?))));
     }
 
-    pub fn open(&self, id: String, is_board: bool) {
-        self.work(Job::Open, move |feed| feed.opened(&id, is_board));
+    pub fn open(&self, id: String, is_board: bool, seq: u64) {
+        self.work(Job::Open, move |feed| feed.opened(&id, is_board, seq));
     }
 
-    fn opened(&self, id: &str, is_board: bool) -> crate::error::Result<Option<Msg>> {
-        Ok(Some(Msg::Opened(Box::new(self.read(id, is_board)?))))
+    pub fn notes(&self, id: String) {
+        self.work(Job::Other, move |feed| {
+            let notes = feed
+                .engine
+                .store
+                .list_blackboard(&id)?
+                .into_iter()
+                .map(|n| (n.key, n.author, n.value.as_str().map_or_else(|| n.value.to_string(), String::from)))
+                .collect();
+            Ok(Some(Msg::Notes(notes)))
+        });
+    }
+
+    fn opened(&self, id: &str, is_board: bool, seq: u64) -> crate::error::Result<Option<Msg>> {
+        Ok(Some(Msg::Opened(seq, Box::new(self.read(id, is_board)?))))
     }
 
     pub fn read(&self, id: &str, is_board: bool) -> crate::error::Result<Campaign> {
@@ -162,7 +185,7 @@ impl Feed {
     }
 
     /// Carry out an order.
-    pub fn send(&self, order: String, standing: Standing, folder: Option<String>, target: Target) {
+    pub fn send(&self, order: String, standing: Standing, folder: Option<String>, target: Target, seq: u64) {
         let kind = if matches!(target, Target::New) { Job::Start } else { Job::Send };
         self.work(kind, move |feed| {
             let engine = &feed.engine;
@@ -178,11 +201,11 @@ impl Feed {
                 }
                 Target::New if standing.formation == Formation::Open => {
                     let request = standing.board(&feed.army, &order, folder);
-                    feed.opened(&engine.boards.create_board(request)?.board.id, true)
+                    feed.opened(&engine.boards.create_board(request)?.board.id, true, seq)
                 }
                 Target::New => {
                     let request = standing.mission(&feed.army, &order, folder);
-                    feed.opened(&engine.submit_mission(request)?.0.id, false)
+                    feed.opened(&engine.submit_mission(request)?.0.id, false, seq)
                 }
                 Target::FollowUp { mission } => {
                     let request = standing.mission(&feed.army, &order, folder);
@@ -195,10 +218,10 @@ impl Feed {
     }
 
     /// Send agents on a march: a plan that somebody wrote down beforehand.
-    pub fn march(&self, file: PathBuf, standing: Standing, folder: Option<String>) {
+    pub fn march(&self, file: PathBuf, standing: Standing, folder: Option<String>, seq: u64) {
         self.work(Job::Start, move |feed| {
             let request = march_request(&feed.army, &standing, &file, folder)?;
-            feed.opened(&feed.engine.submit_mission(request)?.0.id, false)
+            feed.opened(&feed.engine.submit_mission(request)?.0.id, false, seq)
         });
     }
 
@@ -272,10 +295,18 @@ impl Feed {
 
     /// Ask each CLI for its version, all at the same time.
     pub fn ask_versions(&self) {
-        for cohort in self.army.cohorts.iter().filter(|c| c.ready && !c.is_simulated()) {
+        for cohort in self
+            .army
+            .cohorts
+            .iter()
+            .filter(|c| c.ready && !c.is_simulated() && c.kind != crate::config::ProviderKind::CustomCli)
+        {
             let (Some(binary), id, tx) = (cohort.binary.clone(), cohort.id.clone(), self.tx.clone()) else {
                 continue;
             };
+            if binary.contains('/') || binary.contains('\\') {
+                continue;
+            }
             self.runtime.spawn(async move {
                 if let Some(version) = version(&binary).await {
                     let _ = tx.send(Msg::Version(id, version));

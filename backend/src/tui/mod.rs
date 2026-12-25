@@ -82,7 +82,7 @@ fn listen_for_the_end(tx: Sender<Msg>, gate: Gate) {
             tokio::spawn(async move {
                 while signals.recv().await.is_some() {
                     // While another program has the terminal, Ctrl+C is meant for that one.
-                    if (kind != SignalKind::interrupt() || !gate.is_shut()) && tx.send(Msg::HangUp).is_err() {
+                    if (kind != SignalKind::interrupt() || !gate.suppresses_interrupt()) && tx.send(Msg::HangUp).is_err() {
                         return;
                     }
                 }
@@ -97,6 +97,13 @@ fn listen_for_the_end(tx: Sender<Msg>, gate: Gate) {
 const REST: Duration = Duration::from_millis(16);
 
 fn show(mut app: App, rx: Receiver<Msg>, tx: Sender<Msg>, gate: Gate) -> anyhow::Result<()> {
+    struct CloseGate(Gate);
+    impl Drop for CloseGate {
+        fn drop(&mut self) {
+            self.0.close();
+        }
+    }
+    let _close = CloseGate(gate.clone());
     let mut screen = Screen::open()?;
     terminal::listen(tx, gate.clone());
     loop {

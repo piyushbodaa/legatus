@@ -43,6 +43,12 @@ impl ModelBackend for MockBackend {
     }
 
     async fn execute(&self, req: BackendRequest) -> Result<BackendResponse> {
+        if req.cancel.is_cancelled() {
+            return Err(LegatusError::Cancelled(format!(
+                "mock worker '{}' cancelled",
+                req.agent_name
+            )));
+        }
         let start = Instant::now();
         let seq = self.call_counter.fetch_add(1, Ordering::Relaxed) + 1;
         let latency_ms = self.config.simulated_latency_ms.unwrap_or(40);
@@ -58,6 +64,7 @@ impl ModelBackend for MockBackend {
 
         if latency_ms > 0 {
             tokio::select! {
+                biased;
                 _ = req.cancel.cancelled() => {
                     return Err(LegatusError::Cancelled(format!("mock worker '{}' cancelled", req.agent_name)));
                 }
@@ -200,9 +207,13 @@ impl ModelBackend for MockBackend {
             }
         };
 
+        let session_id = req
+            .resume_session_id
+            .clone()
+            .unwrap_or_else(|| format!("mock-sess-{seq}"));
         if let Some(sink) = &req.stream_sink {
             sink(StreamSignal::SessionStarted {
-                id: format!("mock-sess-{seq}"),
+                id: session_id.clone(),
                 provider: self.name.clone(),
             });
             sink(StreamSignal::TextDelta(content.clone()));
@@ -215,7 +226,7 @@ impl ModelBackend for MockBackend {
             provider: self.name.clone(),
             model,
             content,
-            session_id: Some(format!("mock-sess-{seq}")),
+            session_id: Some(session_id),
             usage: UsageStats {
                 input_tokens,
                 output_tokens,

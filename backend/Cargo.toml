@@ -5,6 +5,8 @@ edition = "2024"
 rust-version = "1.89"
 description = "Command an army of AI agents: Claude Code, Codex, Grok Build, Antigravity, Muse Code, Hermes and OpenCode, from one terminal"
 authors = ["Legatus"]
+license = "MIT"
+repository = "https://github.com/piyushbodaa/legatus"
 
 [lib]
 name = "legatus"

@@ -30,24 +30,32 @@ impl GrokCliBackend {
 /// Reads one line of `grok --output-format stream-json --include-partial-messages`.
 pub fn parse_grok_stream_line(line: &str) -> Option<CliEvent> {
     let val: Value = serde_json::from_str(line.trim()).ok().filter(Value::is_object)?;
-    let string = |v: Option<&Value>| v.and_then(Value::as_str).map(String::from);
+    let string = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+    };
+    let delta_string = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
     let mut ev = CliEvent {
-        session_id: string(val.get("session_id").or_else(|| val.get("conversation_id")))
-            .filter(|s| !s.is_empty()),
+        session_id: string(val.get("session_id").or_else(|| val.get("conversation_id"))),
         ..Default::default()
     };
 
     let kind = val.get("type").or_else(|| val.get("event")).and_then(Value::as_str).unwrap_or("");
     match kind {
         "system" | "init" | "session.started" => ev.model = string(val.get("model")),
-        "thinking" => ev.thinking = Some(string(val.get("text")).unwrap_or_default()),
+        "thinking" => ev.thinking = Some(delta_string(val.get("text")).unwrap_or_default()),
         "stream_event" | "content_block_delta" | "text_delta" | "delta" => {
             let words = val
                 .pointer("/event/delta/text")
                 .or_else(|| val.pointer("/delta/text"))
                 .or_else(|| val.get("delta"))
                 .or_else(|| val.get("text"));
-            ev.text = string(words).filter(|t| !t.is_empty()).map(Text::Part);
+            ev.text = delta_string(words).map(Text::Part);
         }
         "assistant" | "message" => {
             let message = val.get("message").unwrap_or(&val);
@@ -82,7 +90,10 @@ pub fn parse_grok_stream_line(line: &str) -> Option<CliEvent> {
                 || subtype.starts_with("error");
             let text = string(val.get("result").or_else(|| val.get("response")).or_else(|| val.get("text")));
             if failed {
-                ev.error = string(val.get("error")).or(text).or_else(|| Some(subtype.replace('_', " ")));
+                ev.error = string(val.get("error"))
+                    .or(text)
+                    .or_else(|| (!subtype.trim().is_empty()).then(|| subtype.replace('_', " ")))
+                    .or_else(|| Some("the turn failed".into()));
             } else {
                 ev.final_text = val
                     .get("structured_output")
@@ -192,14 +203,15 @@ impl ModelBackend for GrokCliBackend {
         let mut cmd = Command::new(cli::locate(&self.name, LABEL, self.binary())?);
         let prompt = NamedTempFile::new()?;
         std::fs::write(prompt.path(), &req.prompt)?;
+        let prompt_temp = prompt.into_temp_path();
 
-        cmd.arg("--prompt-file").arg(prompt.path());
+        cmd.arg("--prompt-file").arg(&*prompt_temp);
         cmd.args(["--output-format", "stream-json", "--include-partial-messages", "--no-alt-screen"]);
         // Added to Grok's own instructions, not in place of them.
         if let Some(rules) = &req.system_prompt
             && !rules.trim().is_empty()
         {
-            cmd.arg("--rules").arg(rules);
+            cmd.arg(format!("--rules={rules}"));
         }
         let model = req.model_override.clone().or_else(|| self.config.model.clone());
         if let Some(model) = &model {
@@ -223,11 +235,10 @@ impl ModelBackend for GrokCliBackend {
         if let Some(dir) = &req.working_dir {
             cmd.arg("--cwd").arg(dir).current_dir(dir);
         }
-        if req.use_worktree.unwrap_or(self.config.use_worktree) {
-            cmd.arg("--worktree");
-        }
         if let Some(session) = &req.resume_session_id {
-            cmd.arg("--resume").arg(session);
+            cmd.arg("--resume").arg(cli::valid_session_id(session)?);
+        } else if req.use_worktree.unwrap_or(self.config.use_worktree) {
+            cmd.arg("--worktree");
         }
         if let Some(schema) = &req.json_schema {
             cmd.arg("--json-schema").arg(schema.to_string());
@@ -244,6 +255,7 @@ impl ModelBackend for GrokCliBackend {
             answer_file: None,
             // Its summary field glues all messages together without a space.
             prefer_last_message: true,
+            temp_files: vec![prompt_temp],
         }
         .run(&req)
         .await

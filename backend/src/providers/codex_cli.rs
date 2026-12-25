@@ -29,18 +29,22 @@ impl CodexCliBackend {
 /// Reads one line of `codex exec --json`.
 pub fn parse_codex_jsonl_line(line: &str) -> Option<CliEvent> {
     let val: Value = serde_json::from_str(line.trim()).ok().filter(Value::is_object)?;
-    let string = |v: Option<&Value>| v.and_then(Value::as_str).map(String::from);
+    let string = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+    };
     let mut ev = CliEvent::default();
 
     match val.get("type").and_then(Value::as_str).unwrap_or("") {
         "thread.started" => ev.session_id = string(val.get("thread_id")),
         kind @ ("item.started" | "item.updated" | "item.completed") => {
             let item = val.get("item").unwrap_or(&Value::Null);
-            read_item(item, kind == "item.completed", &mut ev);
+            read_item(item, kind, &mut ev);
         }
         "turn.completed" => {
             let used = |key: &str| val.pointer(&format!("/usage/{key}")).and_then(Value::as_u64).unwrap_or(0);
-            ev.usage = Some(Usage::Total(UsageStats {
+            ev.usage = Some(Usage::Step(UsageStats {
                 input_tokens: used("input_tokens"),
                 output_tokens: used("output_tokens"),
                 cached_tokens: used("cached_input_tokens"),
@@ -61,18 +65,40 @@ pub fn parse_codex_jsonl_line(line: &str) -> Option<CliEvent> {
     Some(ev)
 }
 
-fn read_item(item: &Value, completed: bool, ev: &mut CliEvent) {
-    let string = |v: Option<&Value>| v.and_then(Value::as_str).map(String::from);
+fn read_item(item: &Value, event_kind: &str, ev: &mut CliEvent) {
+    let completed = event_kind == "item.completed";
+    let string = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+    };
     let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
     let name = match kind {
         "agent_message" => {
-            if completed && let Some(text) = string(item.get("text")).filter(|t| !t.is_empty()) {
-                ev.text = Some(Text::Whole(text));
+            if completed {
+                let text = string(item.get("text")).or_else(|| {
+                    let parts: Vec<&str> = item
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|c| c.get("text").and_then(Value::as_str))
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    (!parts.is_empty()).then(|| parts.join("\n"))
+                });
+                if let Some(text) = text {
+                    ev.text = Some(Text::Whole(text));
+                }
             }
             return;
         }
         "reasoning" => {
-            ev.thinking = Some(string(item.get("text")).unwrap_or_default());
+            match event_kind {
+                "item.started" => ev.thinking = Some(String::new()),
+                "item.completed" => ev.thinking = Some(string(item.get("text")).unwrap_or_default()),
+                _ => {}
+            }
             return;
         }
         "mcp_tool_call" => string(item.get("tool").or_else(|| item.get("name"))).unwrap_or_else(|| "mcp".into()),
@@ -86,12 +112,18 @@ fn read_item(item: &Value, completed: bool, ev: &mut CliEvent) {
         "file_change" => json!({ "changes": item.get("changes").cloned().unwrap_or(Value::Null) }),
         _ => item.clone(),
     };
+    let status = item.get("status").and_then(Value::as_str);
     let done = completed.then(|| ToolDone {
         ok: item.get("exit_code").and_then(Value::as_i64).unwrap_or(0) == 0
-            && item.get("status").and_then(Value::as_str) != Some("failed"),
-        output: string(item.get("aggregated_output"))
-            .map(|o| tool::output_text(&Value::String(o)))
+            && matches!(status, None | Some("completed" | "success" | "succeeded")),
+        output: item
+            .get("aggregated_output")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|o| tool::output_text(&Value::String(o.to_string())))
             .or_else(|| item.pointer("/result/content").map(tool::output_text))
+            .or_else(|| string(item.pointer("/error/message")))
+            .or_else(|| item.get("error").filter(|v| !v.is_null()).map(tool::output_text))
             .unwrap_or_default(),
     });
     ev.tools.push(ToolEvent {
@@ -122,20 +154,15 @@ impl ModelBackend for CodexCliBackend {
 
     async fn execute(&self, req: BackendRequest) -> Result<BackendResponse> {
         let mut cmd = Command::new(cli::locate(&self.name, LABEL, self.binary())?);
-        let answer = NamedTempFile::new()?;
-        let schema = match &req.json_schema {
-            Some(schema) => {
-                let file = NamedTempFile::new()?;
-                std::fs::write(file.path(), serde_json::to_vec(schema)?)?;
-                Some(file)
-            }
-            None => None,
-        };
+        let mut temp_files = Vec::new();
+        let answer_temp = NamedTempFile::new()?.into_temp_path();
+        let answer_path = answer_temp.to_path_buf();
+        temp_files.push(answer_temp);
 
         cmd.arg("exec");
         if let Some(session) = &req.resume_session_id {
             // A resumed thread keeps its own sandbox, folder and worktree.
-            cmd.arg("resume").arg(session);
+            cmd.arg("resume").arg(cli::valid_session_id(session)?);
         } else {
             if let Some(sandbox) = &self.config.sandbox {
                 cmd.arg("--sandbox").arg(sandbox);
@@ -146,8 +173,12 @@ impl ModelBackend for CodexCliBackend {
             if let Some(dir) = &req.working_dir {
                 cmd.arg("-C").arg(dir);
             }
-            if let Some(file) = &schema {
-                cmd.arg("--output-schema").arg(file.path());
+            if let Some(schema) = &req.json_schema {
+                let file = NamedTempFile::new()?;
+                std::fs::write(file.path(), serde_json::to_vec(schema)?)?;
+                let schema_temp = file.into_temp_path();
+                cmd.arg("--output-schema").arg(&*schema_temp);
+                temp_files.push(schema_temp);
             }
         }
         let model = req.model_override.clone().or_else(|| self.config.model.clone());
@@ -163,7 +194,7 @@ impl ModelBackend for CodexCliBackend {
         if self.config.ephemeral {
             cmd.arg("--ephemeral");
         }
-        cmd.arg("--json").arg("-o").arg(answer.path());
+        cmd.arg("--json").arg("-o").arg(&answer_path);
         cmd.args(&self.config.extra_args);
         // The prompt comes from standard input, so its length does not matter.
         cmd.arg("-");
@@ -178,8 +209,9 @@ impl ModelBackend for CodexCliBackend {
             stdin: Some(cli::with_instructions(&req)),
             parse: parse_codex_jsonl_line,
             model,
-            answer_file: Some(answer.path().to_path_buf()),
+            answer_file: Some(answer_path),
             prefer_last_message: true,
+            temp_files,
         }
         .run(&req)
         .await

@@ -13,9 +13,10 @@ import { site } from '../site';
       </p>
 
       <div class="install-box">
-        <pre><code><span class="prompt-sign">$</span> {site.install}
+        <pre tabindex="0" aria-label="Install commands"><code><span class="prompt-sign">$</span> {site.install}
 <span class="prompt-sign">$</span> legatus</code></pre>
         <button type="button" class="copy-btn" data-copy={`${site.install}\nlegatus`}>Copy</button>
+        <span class="visually-hidden copy-status" role="status" aria-live="polite"></span>
       </div>
 
       <p class="actions">
@@ -56,18 +57,23 @@ import { site } from '../site';
 
 <script>
   const copyBtn = document.querySelector<HTMLButtonElement>('.copy-btn');
+  const copyStatus = document.querySelector<HTMLElement>('.copy-status');
+  const defaultLabel = copyBtn?.textContent ?? 'Copy';
+  let resetTimer: number | undefined;
   copyBtn?.addEventListener('click', async () => {
     const text = copyBtn.dataset.copy ?? '';
+    clearTimeout(resetTimer);
     try {
       await navigator.clipboard.writeText(text);
-      const prev = copyBtn.textContent;
       copyBtn.textContent = 'Copied';
-      setTimeout(() => {
-        copyBtn.textContent = prev;
-      }, 1600);
+      if (copyStatus) copyStatus.textContent = 'Copied install commands to clipboard.';
     } catch {
-      /* clipboard unavailable */
+      copyBtn.textContent = 'Copy failed';
+      if (copyStatus) copyStatus.textContent = 'Could not copy install commands to clipboard.';
     }
+    resetTimer = window.setTimeout(() => {
+      copyBtn.textContent = defaultLabel;
+    }, 1600);
   });
 </script>
 

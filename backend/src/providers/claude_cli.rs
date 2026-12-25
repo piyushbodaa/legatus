@@ -28,7 +28,16 @@ impl ClaudeCliBackend {
 /// Reads one line of `claude --output-format stream-json --include-partial-messages`.
 pub fn parse_claude_stream_line(line: &str) -> Option<CliEvent> {
     let val: Value = serde_json::from_str(line.trim()).ok().filter(Value::is_object)?;
-    let string = |v: Option<&Value>| v.and_then(Value::as_str).map(String::from);
+    let string = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+    };
+    let delta_string = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
     let mut ev = CliEvent {
         session_id: string(val.get("session_id")),
         ..Default::default()
@@ -47,7 +56,7 @@ pub fn parse_claude_stream_line(line: &str) -> Option<CliEvent> {
             if let Some(words) = event.pointer("/delta/text").and_then(Value::as_str) {
                 ev.text = Some(Text::Part(words.to_string()));
             }
-            ev.thinking = string(event.pointer("/delta/thinking")).or(ev.thinking);
+            ev.thinking = delta_string(event.pointer("/delta/thinking")).or(ev.thinking);
         }
         "assistant" => {
             let message = val.get("message").unwrap_or(&Value::Null);
@@ -95,9 +104,33 @@ pub fn parse_claude_stream_line(line: &str) -> Option<CliEvent> {
                 || subtype.starts_with("error");
             let text = string(val.get("result"));
             if failed {
+                let errors_text = val.get("errors").and_then(|v| match v {
+                    Value::Array(items) => {
+                        let msgs: Vec<String> = items
+                            .iter()
+                            .filter_map(|item| {
+                                item.as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(String::from)
+                                    .or_else(|| {
+                                        item.get("message")
+                                            .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(String::from)
+                                    })
+                            })
+                            .collect();
+                        (!msgs.is_empty()).then(|| msgs.join("; "))
+                    }
+                    Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+                    _ => None,
+                });
                 ev.error = text
-                    .or_else(|| val.get("errors").map(Value::to_string))
-                    .or_else(|| Some(subtype.replace('_', " ")));
+                    .or(errors_text)
+                    .or_else(|| (!subtype.trim().is_empty()).then(|| subtype.replace('_', " ")))
+                    .or_else(|| Some("the turn failed".into()));
             } else {
                 ev.final_text = val
                     .get("structured_output")
@@ -152,7 +185,7 @@ impl ModelBackend for ClaudeCliBackend {
         if let Some(rules) = &req.system_prompt
             && !rules.trim().is_empty()
         {
-            cmd.arg("--append-system-prompt").arg(rules);
+            cmd.arg(format!("--append-system-prompt={rules}"));
         }
         if let Some(mode) = &self.config.permission_mode {
             cmd.arg("--permission-mode").arg(mode);
@@ -166,19 +199,21 @@ impl ModelBackend for ClaudeCliBackend {
         if let Some(fallback) = &self.config.fallback_model {
             cmd.arg("--fallback-model").arg(fallback);
         }
-        if let Some(budget) = req.max_budget_usd.or(self.config.max_budget_usd)
-            && budget > 0.0
-        {
+        let budget = [req.max_budget_usd, self.config.max_budget_usd]
+            .into_iter()
+            .flatten()
+            .filter(|b| b.is_finite() && *b > 0.0)
+            .reduce(f64::min);
+        if let Some(budget) = budget {
             cmd.arg("--max-budget-usd").arg(format!("{budget:.4}"));
         }
         if self.config.no_session_persistence {
             cmd.arg("--no-session-persistence");
         }
-        if req.use_worktree.unwrap_or(self.config.use_worktree) {
-            cmd.arg("--worktree");
-        }
         if let Some(session) = &req.resume_session_id {
-            cmd.arg("--resume").arg(session);
+            cmd.arg("--resume").arg(cli::valid_session_id(session)?);
+        } else if req.use_worktree.unwrap_or(self.config.use_worktree) {
+            cmd.arg("--worktree");
         }
         if let Some(schema) = &req.json_schema {
             cmd.arg("--json-schema").arg(schema.to_string());
@@ -199,6 +234,7 @@ impl ModelBackend for ClaudeCliBackend {
             model,
             answer_file: None,
             prefer_last_message: false,
+            temp_files: Vec::new(),
         }
         .run(&req)
         .await

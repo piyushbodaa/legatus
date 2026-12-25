@@ -218,7 +218,7 @@ pub struct How {
     #[arg(short, long, alias = "critic")]
     pub tribune: bool,
     /// Give each agent a git worktree of its own
-    #[arg(long)]
+    #[arg(long, alias = "worktree")]
     pub worktrees: bool,
     /// Stop when this much has been spent, in US dollars
     #[arg(long, value_name = "USD")]
@@ -346,14 +346,31 @@ async fn told_to_stop() {
 }
 
 fn init(output: &Path, force: bool) -> Result<ExitCode> {
-    if output.exists() && !force {
-        bail!("{} is there already. Use --force to replace it", output.display());
-    }
-    if let Some(folder) = output.parent() {
+    if let Some(folder) = output.parent()
+        && !folder.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(folder).with_context(|| format!("cannot create {}", folder.display()))?;
     }
-    std::fs::write(output, include_str!("../../legatus.example.toml"))
-        .with_context(|| format!("cannot write {}", output.display()))?;
+    let contents = include_str!("../../legatus.example.toml");
+    if force {
+        std::fs::write(output, contents)
+            .with_context(|| format!("cannot write {}", output.display()))?;
+    } else {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(output)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    anyhow!("{} is there already. Use --force to replace it", output.display())
+                } else {
+                    anyhow!("cannot write {}: {e}", output.display())
+                }
+            })?;
+        file.write_all(contents.as_bytes())
+            .with_context(|| format!("cannot write {}", output.display()))?;
+    }
     println!("Wrote {}. Everything in it is optional.", output.display());
     Ok(ExitCode::SUCCESS)
 }
@@ -403,7 +420,7 @@ impl Session {
             Command::Order { order, formation, after, size, rounds, how } => {
                 let army = self.army();
                 let json = how.json;
-                let standing = terms(&army, formation, how)?;
+                let standing = terms(&army, formation, how, true)?;
                 if formation == Formation::Open {
                     if after.is_some() {
                         bail!("a campaign in open order goes on with `legatus board post`");
@@ -431,9 +448,19 @@ impl Session {
             Command::March { file, how, commander, concurrency } => {
                 let army = self.army();
                 let json = how.json;
+                let has_with = !how.with.is_empty();
                 let (tribune, worktrees, budget) = (how.tribune, how.worktrees, how.budget);
-                let standing = terms(&army, Formation::Legion, how)?;
+                let standing = terms(&army, Formation::Legion, how, has_with)?;
                 let mut request = tui::feed::march_request(&army, &standing, &file, None)?;
+                // When `--with` is given on an object-format plan file, apply the chosen cohort routes.
+                if has_with {
+                    let chosen = standing.mission(&army, &request.objective, None);
+                    request.worker_route = chosen.worker_route.or(request.worker_route);
+                    request.commander_route = chosen.commander_route.or(request.commander_route);
+                    if tribune || request.enable_critic {
+                        request.critic_route = chosen.critic_route.or(request.critic_route);
+                    }
+                }
                 request.working_dir = self.named_folder().or(request.working_dir).or_else(|| Some(self.folder()));
                 request.commander_route = commander.or(request.commander_route);
                 request.max_concurrency = concurrency.or(request.max_concurrency);
@@ -522,42 +549,68 @@ impl Session {
             let latest: Option<CampaignSummary> = store.list_campaigns(1)?.pop();
             return latest.map(|c| (c.id, c.is_board)).ok_or_else(|| anyhow!("there are no campaigns yet"));
         }
-        if let Ok(mission) = store.resolve_mission(id) {
-            return Ok((campaign_of(&store.get_mission(&mission)?).to_string(), false));
+        let mission_res = store.resolve_mission(id);
+        let board_res = store.resolve_board(id);
+        match (mission_res, board_res) {
+            (Err(e @ crate::error::LegatusError::Validation(_)), _)
+            | (_, Err(e @ crate::error::LegatusError::Validation(_))) => Err(e.into()),
+            (Ok(_), Ok(_)) => bail!("more than one campaign starts with '{id}'"),
+            (Ok(mission), Err(_)) => Ok((campaign_of(&store.get_mission(&mission)?).to_string(), false)),
+            (Err(_), Ok(board)) => Ok((board, true)),
+            (Err(_), Err(_)) => bail!("there is no campaign {id}. `legatus campaigns` lists them"),
         }
-        store
-            .resolve_board(id)
-            .map(|board| (board, true))
-            .map_err(|_| anyhow!("there is no campaign {id}. `legatus campaigns` lists them"))
     }
 
     fn recall(&self, id: Option<&str>) -> Result<ExitCode> {
+        if let Some(id) = id {
+            let (resolved, is_board) = self.find(id)?;
+            if is_board {
+                let board = self.engine.store.get_board(&resolved)?;
+                let busy = self
+                    .engine
+                    .store
+                    .list_board_agents(&resolved)?
+                    .iter()
+                    .any(|a| a.state == crate::models::BoardAgentState::Working);
+                if !busy {
+                    println!("{} is not running.", board.name);
+                } else {
+                    self.engine.boards.stop_board(&resolved)?;
+                    println!("Recalled {}.", board.name);
+                }
+            } else {
+                let missions = self.engine.store.campaign_missions(&resolved)?;
+                let first_title = missions.first().map(|m| m.title.as_str()).unwrap_or(&resolved);
+                let latest = missions.last().ok_or_else(|| anyhow!("there is no campaign {resolved}"))?;
+                if latest.status.is_terminal() {
+                    println!("{first_title} is not running.");
+                } else {
+                    self.engine.cancel_mission(&latest.id)?;
+                    println!("Recalled {first_title}.");
+                }
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+
         let all = self.engine.store.list_campaigns(500)?;
         let running: Vec<&CampaignSummary> = all.iter().filter(|c| tui::is_running(c)).collect();
-        let campaign = match (id, running.as_slice()) {
-            (Some(id), _) => {
-                let (id, _) = self.find(id)?;
-                all.iter().find(|c| c.id == id).ok_or_else(|| anyhow!("there is no campaign {id}"))?
-            }
-            (None, []) => {
+        let campaign = match running.as_slice() {
+            [] => {
                 println!("Nothing is running.");
                 return Ok(ExitCode::SUCCESS);
             }
-            (None, [one]) => one,
-            (None, several) => {
+            [one] => *one,
+            several => {
                 print::campaigns(&several.iter().map(|c| (*c).clone()).collect::<Vec<_>>());
                 bail!("more than one campaign is running. Say which one to recall");
             }
         };
-        if !tui::is_running(campaign) {
-            println!("{} is not running.", campaign.title);
-        } else if campaign.is_board {
+        if campaign.is_board {
             self.engine.boards.stop_board(&campaign.id)?;
-            println!("Recalled {}.", campaign.title);
         } else {
             self.engine.cancel_mission(&campaign.latest)?;
-            println!("Recalled {}.", campaign.title);
         }
+        println!("Recalled {}.", campaign.title);
         Ok(ExitCode::SUCCESS)
     }
 
@@ -577,7 +630,7 @@ impl Session {
 }
 
 /// Check the terms of an order before anybody is sent anywhere.
-fn terms(army: &Army, formation: Formation, how: How) -> Result<Standing> {
+fn terms(army: &Army, formation: Formation, how: How, require_agent: bool) -> Result<Standing> {
     let mut cohorts = Vec::new();
     for name in how.with.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
         let cohort = army.find(name).ok_or_else(|| {
@@ -589,7 +642,7 @@ fn terms(army: &Army, formation: Formation, how: How) -> Result<Standing> {
         }
         cohorts.push(cohort.id.clone());
     }
-    if army.chosen(&cohorts).is_empty() {
+    if require_agent && army.chosen(&cohorts).is_empty() {
         bail!("no agent CLI was found. Install one first, such as Claude Code or Codex");
     }
     let standing = Standing {

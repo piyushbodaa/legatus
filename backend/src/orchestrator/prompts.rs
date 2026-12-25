@@ -230,8 +230,10 @@ pub fn extract_json_value(raw: &str) -> Option<Value> {
         }
     }
 
-    // Fallback: scan for first balanced `{ ... }` JSON object.
-    if let Some(start) = trimmed.find('{') {
+    // Fallback: scan for balanced `{ ... }` JSON objects, skipping invalid brace spans in prose.
+    let mut search_from = 0usize;
+    while let Some(rel) = trimmed[search_from..].find('{') {
+        let start = search_from + rel;
         let mut depth = 0i32;
         let mut in_string = false;
         let mut escaped = false;
@@ -262,6 +264,7 @@ pub fn extract_json_value(raw: &str) -> Option<Value> {
                 _ => {}
             }
         }
+        search_from = start + 1;
     }
 
     None

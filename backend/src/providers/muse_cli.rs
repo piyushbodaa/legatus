@@ -29,7 +29,16 @@ impl MuseCliBackend {
 /// Reads one record of `muse exec --json`.
 pub fn parse_muse_jsonl_line(line: &str) -> Option<CliEvent> {
     let val: Value = serde_json::from_str(line.trim()).ok().filter(Value::is_object)?;
-    let string = |v: Option<&Value>| v.and_then(Value::as_str).map(String::from);
+    let string = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+    };
+    let delta_string = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
     let payload = val.get("payload").unwrap_or(&Value::Null);
     let mut ev = CliEvent::default();
     if val.pointer("/stream/kind").and_then(Value::as_str) == Some("session") {
@@ -39,10 +48,10 @@ pub fn parse_muse_jsonl_line(line: &str) -> Option<CliEvent> {
     match val.get("payload_type").and_then(Value::as_str).unwrap_or("") {
         "run.model.configured" => ev.model = string(payload.get("model_id")),
         "run.output.delta" => {
-            ev.text = string(payload.get("text").or_else(|| payload.get("delta"))).map(Text::Part);
+            ev.text = delta_string(payload.get("text").or_else(|| payload.get("delta"))).map(Text::Part);
         }
         "run.reasoning.delta" | "run.thinking.delta" => {
-            ev.thinking = Some(string(payload.get("text")).unwrap_or_default());
+            ev.thinking = Some(delta_string(payload.get("text")).unwrap_or_default());
         }
         // `{"operation": "tool:bash", "idempotency_key": "tool:call_…"}` when a tool starts.
         "task.lifecycle.side_effect_intent" => {
@@ -59,13 +68,14 @@ pub fn parse_muse_jsonl_line(line: &str) -> Option<CliEvent> {
             let outcome = payload.pointer("/correlation_facts/outcome").and_then(Value::as_str);
             let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
             let detail: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+            let is_run = tool::ToolKind::of(&name) == tool::ToolKind::Run;
             ev.tools.push(ToolEvent {
                 id: string(payload.get("call_id")).unwrap_or_else(|| name.clone()),
                 summary: if detail.is_object() { tool::summarize(&name, &detail) } else { String::new() },
                 name,
                 done: Some(ToolDone {
                     ok: outcome.is_none_or(|o| o == "success")
-                        && detail.get("exit_code").and_then(Value::as_i64).unwrap_or(0) == 0,
+                        && (!is_run || detail.get("exit_code").and_then(Value::as_i64).unwrap_or(0) == 0),
                     output: tool::output_text(&Value::String(text.to_string())),
                 }),
             });
@@ -89,6 +99,8 @@ pub fn parse_muse_jsonl_line(line: &str) -> Option<CliEvent> {
             ev.error = ["reason", "error", "message"]
                 .iter()
                 .find_map(|k| string(payload.get(*k)))
+                .or_else(|| string(payload.pointer("/error/message")))
+                .or_else(|| string(payload.pointer("/error/reason")))
                 .or_else(|| Some(ended.replace("run.terminal.", "the run ")));
         }
         _ => {}
@@ -116,18 +128,13 @@ impl ModelBackend for MuseCliBackend {
 
     async fn execute(&self, req: BackendRequest) -> Result<BackendResponse> {
         let mut cmd = Command::new(cli::locate(&self.name, LABEL, self.binary())?);
+        let mut temp_files = Vec::new();
         let prompt = NamedTempFile::new()?;
         std::fs::write(prompt.path(), cli::with_instructions(&req))?;
-        let schema = match &req.json_schema {
-            Some(schema) => {
-                let file = NamedTempFile::new()?;
-                std::fs::write(file.path(), serde_json::to_vec(schema)?)?;
-                Some(file)
-            }
-            None => None,
-        };
+        let prompt_temp = prompt.into_temp_path();
 
-        cmd.args(["exec", "--json", "--prompt-file"]).arg(prompt.path());
+        cmd.args(["exec", "--json", "--prompt-file"]).arg(&*prompt_temp);
+        temp_files.push(prompt_temp);
         cmd.args(["--disable-reminders", "--disable-request-user-input"]);
         let service = self.config.cli_provider.as_deref().unwrap_or("meta");
         cmd.arg("--provider").arg(service);
@@ -144,16 +151,19 @@ impl ModelBackend for MuseCliBackend {
         if let Some(dir) = &req.working_dir {
             cmd.arg("--workspace").arg(dir).current_dir(dir);
         }
-        if req.use_worktree.unwrap_or(self.config.use_worktree) {
+        if let Some(session) = &req.resume_session_id {
+            cmd.arg("--session-id").arg(cli::valid_session_id(session)?);
+        } else if req.use_worktree.unwrap_or(self.config.use_worktree) {
             cmd.args(["--worktree", "create"]);
         }
-        if let Some(file) = &schema
+        if let Some(schema) = &req.json_schema
             && service == "meta"
         {
-            cmd.arg("--output-schema").arg(file.path());
-        }
-        if let Some(session) = &req.resume_session_id {
-            cmd.arg("--session-id").arg(session);
+            let file = NamedTempFile::new()?;
+            std::fs::write(file.path(), serde_json::to_vec(schema)?)?;
+            let schema_temp = file.into_temp_path();
+            cmd.arg("--output-schema").arg(&*schema_temp);
+            temp_files.push(schema_temp);
         }
         if let Some(mode) = &self.config.approval_mode {
             cmd.arg("--approval-mode").arg(mode);
@@ -175,6 +185,7 @@ impl ModelBackend for MuseCliBackend {
             model,
             answer_file: None,
             prefer_last_message: false,
+            temp_files,
         }
         .run(&req)
         .await

@@ -14,7 +14,10 @@ use ratatui::layout::Rect;
 use ratatui::text::Span;
 
 pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) {
-    let marked = area.height >= 14 && area.width >= legion::WIDTH;
+    if area.height == 0 || area.width < 4 {
+        return;
+    }
+    let marked = area.height >= 14 && area.width >= legion::WIDTH + 4;
     let beside = marked && area.width >= legion::WIDTH + 40;
     let mut y = area.y + if area.height >= 28 { 2 } else { u16::from(area.height >= 16) };
 
@@ -24,7 +27,7 @@ pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) {
         app.legion.draw(spot, buf, app.now, wind);
         if beside {
             let x = spot.right() + 7;
-            cohort_column(app, Rect::new(x, spot.y.saturating_sub(1), area.right() - x, legion::HEIGHT + 2), buf);
+            cohort_column(app, Rect::new(x, spot.y.saturating_sub(1), area.right().saturating_sub(x), legion::HEIGHT + 2), buf);
         }
         y += legion::HEIGHT + 1;
         put(buf, area.x + 2, y, area.width - 2, tagline(app, area.width as usize - 4));
@@ -34,8 +37,9 @@ pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) {
         put(buf, area.x + 2, y, area.width - 2, spans);
     }
     y += 2;
-    if !beside {
-        y += cohort_lines(app, Rect::new(area.x + 2, y, area.width - 2, 2), buf) + 1;
+    if !beside && y < area.bottom() {
+        let room = area.bottom().saturating_sub(y).min(2);
+        y += cohort_lines(app, Rect::new(area.x + 2, y, area.width - 2, room), buf) + 1;
     }
     if y < area.bottom() {
         list(app, Rect::new(area.x, y, area.width, area.bottom() - y), buf);
@@ -76,6 +80,9 @@ fn at_camp(army: &Army) -> Vec<&Cohort> {
 }
 
 fn cohort_column(app: &mut App, area: Rect, buf: &mut Buffer) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
     let all = at_camp(&app.army);
     let ready = all.iter().filter(|c| c.ready).count();
     let head = vec![
@@ -83,10 +90,10 @@ fn cohort_column(app: &mut App, area: Rect, buf: &mut Buffer) {
         span(format!("  {ready} of {} ready", all.len()), theme::FAINT),
     ];
     put(buf, area.x, area.y, area.width, head);
-    let room = area.height as usize - 1;
+    let room = (area.height as usize).saturating_sub(1);
     let names = all.iter().map(|c| width(&c.name)).max().unwrap_or(0).min(22);
     let more = all.len().saturating_sub(room);
-    let shown = if more > 0 { room - 1 } else { room };
+    let shown = if more > 0 { room.saturating_sub(1) } else { room };
     for (i, cohort) in all.into_iter().take(shown).enumerate() {
         let y = area.y + 1 + i as u16;
         put(buf, area.x, y, area.width, cohort_name(app, cohort).to_vec());
@@ -96,7 +103,11 @@ fn cohort_column(app: &mut App, area: Rect, buf: &mut Buffer) {
             (true, None) => (String::new(), theme::DIM),
             (false, _) => (cohort.missing().into(), theme::FAINT),
         };
-        put(buf, area.x + 2 + names as u16 + 3, y, 14, vec![span(fit(&note, 14), color)]);
+        let note_x = area.x + 2 + names as u16 + 3;
+        let note_room = area.right().saturating_sub(note_x).min(14);
+        if note_room > 0 {
+            put(buf, note_x, y, note_room, vec![span(fit(&note, note_room as usize), color)]);
+        }
     }
     if more > 0 {
         let text = format!("and {} more", more + 1);

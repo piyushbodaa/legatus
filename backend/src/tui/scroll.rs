@@ -21,6 +21,7 @@ pub struct Scroll {
     /// Lines below the window. At zero the newest line is in sight.
     below: f32,
     target: f32,
+    jump_to: Option<usize>,
     blocks: HashMap<usize, Block>,
     width: usize,
     height: usize,
@@ -32,6 +33,7 @@ pub struct Scroll {
 
 impl Scroll {
     pub fn by(&mut self, lines: i32) {
+        self.jump_to = None;
         self.target = (self.target + lines as f32).max(0.0);
     }
 
@@ -41,10 +43,12 @@ impl Scroll {
     }
 
     pub fn go_to_end(&mut self) {
+        self.jump_to = None;
         self.target = 0.0;
     }
 
     pub fn go_to_start(&mut self) {
+        self.jump_to = None;
         self.target = f32::MAX / 4.0;
     }
 
@@ -53,12 +57,23 @@ impl Scroll {
         *self = Self::default();
     }
 
+    /// Drop cached laid-out blocks without losing the current scroll position.
+    pub fn invalidate(&mut self) {
+        self.blocks.clear();
+    }
+
+    /// Stop any in-progress glide immediately.
+    pub fn snap(&mut self) {
+        self.jump_to = None;
+        self.below = self.target;
+    }
+
     pub fn is_at_end(&self) -> bool {
-        self.target < 0.5
+        self.jump_to.is_none() && self.target < 0.5
     }
 
     pub fn is_moving(&self) -> bool {
-        (self.target - self.below).abs() > 0.01
+        self.jump_to.is_some() || (self.target - self.below).abs() > 0.01
     }
 
     pub fn block_at(&self, row: u16) -> Option<usize> {
@@ -67,8 +82,7 @@ impl Scroll {
 
     /// Scroll so that a block can be read from its beginning.
     pub fn show(&mut self, index: usize) {
-        let below: usize = (index..self.count).map(|i| self.lines_of(i)).sum::<usize>() + self.live;
-        self.target = below.saturating_sub(self.height) as f32;
+        self.jump_to = Some(index);
     }
 
     fn lines_of(&self, index: usize) -> usize {
@@ -109,8 +123,17 @@ impl Scroll {
             block.lines.len()
         };
 
-        // Someone reading further up should not be moved by what is added at the end.
-        if self.below > 0.0 {
+        if let Some(index) = self.jump_to.take() {
+            if index < count {
+                let exact_end = count.min(index.saturating_add(400));
+                let exact: usize = (index..exact_end).map(|i| ensure(&mut self.blocks, i)).sum();
+                let est: usize = (exact_end..count).map(|i| self.lines_of(i)).sum();
+                self.target = (exact + est + live.len()).saturating_sub(height) as f32;
+            } else {
+                self.target = 0.0;
+            }
+        } else if self.below > 0.0 && !self.is_at_end() {
+            // Someone reading further up should not be moved by what is added at the end.
             let added: usize = (self.count..count).map(|i| ensure(&mut self.blocks, i)).sum();
             let shift = added as f32 + live.len() as f32 - self.live as f32;
             self.below = (self.below + shift).max(0.0);
@@ -168,6 +191,12 @@ impl Scroll {
             show(&self.blocks[&i].lines, Some(i), &mut y, &mut skip);
         }
         show(live, None, &mut y, &mut skip);
+
+        if self.blocks.len() > 256 {
+            let keep_from = first.saturating_sub(64);
+            let keep_to = first.saturating_add(192).max(count);
+            self.blocks.retain(|&idx, _| (keep_from..=keep_to).contains(&idx));
+        }
     }
 }
 

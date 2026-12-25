@@ -154,6 +154,8 @@ impl Agent {
         self.started = Some(at);
         self.ended = None;
         self.thinking = false;
+        self.live.clear();
+        self.flow.restart();
     }
 
     fn end(&mut self, state: State, at: DateTime<Utc>) {
@@ -343,7 +345,10 @@ impl Campaign {
 
     pub fn usage(&self) -> UsageStats {
         let mut total = UsageStats::default();
-        for usage in self.spent.values() {
+        for (id, usage) in &self.spent {
+            if !self.is_board && self.phase.is_open() && id == &self.mission {
+                continue;
+            }
             total.add_assign(usage);
         }
         // A mission is only added up when it ends.

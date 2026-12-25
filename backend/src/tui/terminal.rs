@@ -20,8 +20,9 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use std::io::{self, BufWriter, Stdout, Write};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Presses and the wheel. Reports of every movement would only keep Legatus awake.
 const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1006h";
@@ -34,22 +35,31 @@ pub struct Screen {
     terminal: Terminal<CrosstermBackend<BufWriter<Stdout>>>,
     depth: Depth,
     title: String,
+    active: Arc<AtomicBool>,
 }
 
 impl Screen {
     pub fn open() -> io::Result<Self> {
-        // Whatever goes wrong on this thread, the terminal is usable when it is reported.
-        let (before, thread) = (std::panic::take_hook(), std::thread::current().id());
+        let active = Arc::new(AtomicBool::new(true));
+        // Whatever goes wrong on this thread while the screen is open, the terminal is usable when it is reported.
+        let (before, thread, flag) = (std::panic::take_hook(), std::thread::current().id(), active.clone());
         std::panic::set_hook(Box::new(move |info| {
-            if std::thread::current().id() == thread {
+            if std::thread::current().id() == thread && flag.load(Ordering::Relaxed) {
                 let _ = give_back();
             }
             before(info);
         }));
         let out = BufWriter::with_capacity(1 << 16, io::stdout());
-        let screen =
-            Self { terminal: Terminal::new(CrosstermBackend::new(out))?, depth: Depth::detect(), title: String::new() };
-        take()?;
+        let screen = Self {
+            terminal: Terminal::new(CrosstermBackend::new(out))?,
+            depth: Depth::detect(),
+            title: String::new(),
+            active,
+        };
+        if let Err(err) = take() {
+            screen.active.store(false, Ordering::Relaxed);
+            return Err(err);
+        }
         Ok(screen)
     }
 
@@ -57,7 +67,8 @@ impl Screen {
         queue!(self.terminal.backend_mut(), BeginSynchronizedUpdate)?;
         let title = app.window_title();
         if title != self.title {
-            queue!(self.terminal.backend_mut(), Print(format!("\x1b]2;{title}\x07")))?;
+            let safe: String = title.chars().filter(|c| !c.is_control()).collect();
+            queue!(self.terminal.backend_mut(), Print(format!("\x1b]2;{safe}\x07")))?;
             self.title = title;
         }
         let depth = self.depth;
@@ -90,19 +101,26 @@ impl Screen {
 
     /// Let something else use the terminal for a while.
     pub fn lend<T>(&mut self, gate: &Gate, use_it: impl FnOnce() -> T) -> io::Result<T> {
+        struct Reopen<'a>(&'a Gate);
+        impl Drop for Reopen<'_> {
+            fn drop(&mut self) {
+                self.0.open();
+            }
+        }
         gate.shut();
+        let _reopen = Reopen(gate);
         give_back()?;
         let result = use_it();
         take()?;
         self.title.clear();
         self.terminal.clear()?;
-        gate.open();
         Ok(result)
     }
 }
 
 impl Drop for Screen {
     fn drop(&mut self) {
+        self.active.store(false, Ordering::Relaxed);
         let _ = give_back();
     }
 }
@@ -122,8 +140,9 @@ fn take() -> io::Result<()> {
 }
 
 fn give_back() -> io::Result<()> {
-    execute!(
+    let res = execute!(
         io::stdout(),
+        EndSynchronizedUpdate,
         PopKeyboardEnhancementFlags,
         DisableFocusChange,
         DisableBracketedPaste,
@@ -131,8 +150,9 @@ fn give_back() -> io::Result<()> {
         LeaveAlternateScreen,
         Print(TITLE_BACK),
         Show
-    )?;
-    disable_raw_mode()
+    );
+    let raw = disable_raw_mode();
+    res.and(raw)
 }
 
 /// Run another program in this terminal until it ends. Returns what went wrong.
@@ -142,7 +162,11 @@ pub fn hand_over(program: &str, args: &[String], folder: Option<&str>) -> Option
     if let Some(folder) = folder.filter(|f| std::path::Path::new(f).is_dir()) {
         command.current_dir(folder);
     }
-    command.status().err().map(|e| e.to_string())
+    match command.status() {
+        Ok(status) if status.success() => None,
+        Ok(status) => Some(format!("exited with {status}")),
+        Err(e) => Some(e.to_string()),
+    }
 }
 
 /// Ctrl+Z: back to the shell, until `fg`.
@@ -163,6 +187,9 @@ pub struct Gate(Arc<(Mutex<GateState>, Condvar)>);
 struct GateState {
     shut: bool,
     waiting: bool,
+    closed: bool,
+    /// Brief grace period after reopening so a Ctrl+C meant for the child does not quit Legatus.
+    suppress_until: Option<Instant>,
 }
 
 impl Gate {
@@ -170,44 +197,76 @@ impl Gate {
         self.0.0.lock().shut
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.0.0.lock().closed
+    }
+
+    pub fn suppresses_interrupt(&self) -> bool {
+        let state = self.0.0.lock();
+        state.shut || state.suppress_until.is_some_and(|until| Instant::now() < until)
+    }
+
     /// Returns when nobody is reading any more.
     fn shut(&self) {
         let mut state = self.0.0.lock();
         state.shut = true;
-        // The reader sleeps until something happens. A change of size counts as something.
-        #[cfg(unix)]
-        // SAFETY: as above, and the handler for this signal is installed by crossterm.
-        unsafe {
-            libc::raise(libc::SIGWINCH);
-        }
-        if !state.waiting {
-            self.0.1.wait_for(&mut state, Duration::from_millis(600));
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while !state.waiting && !state.closed {
+            // The reader sleeps until something happens. A change of size counts as something.
+            #[cfg(unix)]
+            // SAFETY: as above, and the handler for this signal is installed by crossterm.
+            unsafe {
+                libc::raise(libc::SIGWINCH);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            self.0.1.wait_for(&mut state, remaining.min(Duration::from_millis(150)));
         }
     }
 
     fn open(&self) {
-        self.0.0.lock().shut = false;
+        let mut state = self.0.0.lock();
+        state.shut = false;
+        state.suppress_until = Some(Instant::now() + Duration::from_millis(250));
         self.0.1.notify_all();
     }
 
-    /// Wait here while the gate is shut.
-    fn pass(&self) {
+    /// Signal the input reader thread to stop before shutdown.
+    pub fn close(&self) {
+        {
+            let mut state = self.0.0.lock();
+            state.closed = true;
+            state.shut = false;
+            self.0.1.notify_all();
+        }
+        #[cfg(unix)]
+        // SAFETY: wakes crossterm::event::read() so the reader thread exits promptly.
+        unsafe {
+            libc::raise(libc::SIGWINCH);
+        }
+    }
+
+    /// Wait here while the gate is shut. Returns false once the gate has been closed.
+    fn pass(&self) -> bool {
         let mut state = self.0.0.lock();
-        while state.shut {
+        while state.shut && !state.closed {
             state.waiting = true;
             self.0.1.notify_all();
             self.0.1.wait(&mut state);
         }
         state.waiting = false;
+        !state.closed
     }
 }
 
 /// Read keys, and send them on.
 pub fn listen(tx: Sender<Msg>, gate: Gate) {
     std::thread::spawn(move || {
-        loop {
-            gate.pass();
+        while gate.pass() {
             match next_event() {
+                Ok(_) if gate.is_closed() => return,
                 Ok(Some(_)) if gate.is_shut() => {}
                 Ok(Some(event)) => {
                     if tx.send(Msg::Input(event)).is_err() {
@@ -216,7 +275,9 @@ pub fn listen(tx: Sender<Msg>, gate: Gate) {
                 }
                 Ok(None) => {}
                 Err(_) => {
-                    let _ = tx.send(Msg::HangUp);
+                    if !gate.is_closed() {
+                        let _ = tx.send(Msg::HangUp);
+                    }
                     return;
                 }
             }

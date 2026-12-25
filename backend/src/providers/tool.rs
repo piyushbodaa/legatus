@@ -25,31 +25,36 @@ pub enum ToolKind {
 
 impl ToolKind {
     pub fn of(name: &str) -> Self {
-        let n: String = name
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .map(|c| c.to_ascii_lowercase())
-            .collect();
-        let has = |words: &[&str]| words.iter().any(|w| n.contains(w));
+        let tokens = split_tokens(name);
+        let n: String = tokens.concat();
+        let has_word = |words: &[&str]| words.iter().any(|w| tokens.iter().any(|t| t == w));
+        let has_phrase = |phrases: &[&str]| phrases.iter().any(|p| n.contains(p));
 
         // The order matters: `todo_write` is a plan, `web_search` is not a file search.
-        if has(&["todo", "updateplan", "exitplan"]) {
+        if has_word(&["todo", "todos"]) || has_phrase(&["updateplan", "exitplan"]) {
             Self::Plan
-        } else if has(&["websearch", "searchweb", "fetch", "readurl", "openurl", "browse"]) {
+        } else if has_word(&["fetch", "browse", "webfetch", "websearch"])
+            || has_phrase(&["websearch", "searchweb", "readurl", "openurl"])
+        {
             Self::Fetch
-        } else if has(&["bash", "shell", "terminal", "runcommand", "commandexecution", "execute", "exec"]) {
+        } else if has_word(&["bash", "shell", "terminal", "exec"])
+            || has_phrase(&["runcommand", "commandexecution", "shelltool", "terminaltool"])
+            || matches!(n.as_str(), "execute" | "executecommand" | "run")
+        {
             Self::Run
-        } else if has(&["edit", "patch", "replace", "filechange", "updatefile"]) {
+        } else if has_word(&["edit", "patch", "replace", "applypatch"])
+            || has_phrase(&["filechange", "updatefile", "replacefile", "multireplace", "editfile"])
+        {
             Self::Edit
-        } else if has(&["write", "createfile"]) {
+        } else if has_word(&["write"]) || has_phrase(&["createfile", "writefile", "writetofile"]) {
             Self::Write
-        } else if has(&["listdir", "listfiles"]) || matches!(n.as_str(), "ls" | "list") {
+        } else if has_phrase(&["listdir", "listfiles"]) || matches!(n.as_str(), "ls" | "list") {
             Self::List
-        } else if has(&["grep", "glob", "search", "find"]) {
+        } else if has_word(&["grep", "glob", "search", "find"]) {
             Self::Search
-        } else if n.starts_with("read") || n.starts_with("view") {
+        } else if has_word(&["read", "view"]) || has_phrase(&["fileread", "getfile", "readfile", "viewfile"]) {
             Self::Read
-        } else if has(&["subagent", "delegate"]) || matches!(n.as_str(), "task" | "agent") {
+        } else if has_word(&["subagent", "delegate", "task", "agent"]) {
             Self::Delegate
         } else {
             Self::Other
@@ -81,6 +86,30 @@ impl ToolKind {
             (Self::Other, true) => "Used",
         }
     }
+}
+
+fn split_tokens(name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for c in name.chars() {
+        if !c.is_ascii_alphanumeric() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            prev_lower = false;
+            continue;
+        }
+        if c.is_ascii_uppercase() && prev_lower && !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+        prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+        cur.push(c.to_ascii_lowercase());
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 /// The part worth reading: the command, the file, the search words.
@@ -138,18 +167,51 @@ pub fn seen_from(folders: &[String], name: &str, summary: &str) -> String {
         return summary.to_string();
     }
     let mut seen = summary.to_string();
-    for folder in folders.iter().map(|f| f.trim_end_matches('/')).filter(|f| !f.is_empty()) {
-        // First everything inside of it, then the folder itself at the end.
-        seen = seen.replace(&format!("{folder}/"), "");
-        if let Some(rest) = seen.strip_suffix(folder) {
-            seen = format!("{rest}.");
-        }
+    for folder in folders
+        .iter()
+        .map(|f| f.trim_end_matches(['/', '\\']))
+        .filter(|f| !f.is_empty())
+    {
+        seen = strip_folder_boundary(&seen, folder);
     }
     match kind {
         ToolKind::Search => seen.strip_suffix(" in .").map(String::from).unwrap_or(seen),
-        ToolKind::List if matches!(seen.as_str(), "" | "." | "./") => "this folder".into(),
+        ToolKind::List if matches!(seen.as_str(), "" | "." | "./" | ".\\") => "this folder".into(),
         _ => seen,
     }
+}
+
+/// Replaces `folder/` (or `folder\`) and exact `folder` tokens only at path/token boundaries,
+/// never corrupting paths like `/var/tmp/app/main.rs` when `folder` is `/tmp/app`.
+fn strip_folder_boundary(text: &str, folder: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find(folder) {
+        let prefix = &rest[..pos];
+        let at_start = pos == 0
+            || prefix.ends_with(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | '(' | '[' | '\'' | '"'));
+        if !at_start {
+            out.push_str(&rest[..pos + folder.len()]);
+            rest = &rest[pos + folder.len()..];
+            continue;
+        }
+        let after = &rest[pos + folder.len()..];
+        if let Some(child) = after.strip_prefix('/').or_else(|| after.strip_prefix('\\')) {
+            out.push_str(prefix);
+            rest = child;
+        } else if after.is_empty()
+            || after.starts_with(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | ')' | ']' | '\'' | '"'))
+        {
+            out.push_str(prefix);
+            out.push('.');
+            rest = after;
+        } else {
+            out.push_str(&rest[..pos + folder.len()]);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Tool output as plain text, shortened, without the wrapping some CLIs put around it.
@@ -168,42 +230,112 @@ pub fn output_text(value: &Value) -> String {
         Value::Object(_) => object_output(value).unwrap_or_else(|| value.to_string()),
         other => other.to_string(),
     };
-    clip(raw.replace("\r\n", "\n").trim_end(), OUTPUT_CHARS)
+    let clean = crate::providers::cli::strip_ansi(&raw.replace("\r\n", "\n"));
+    clip(clean.trim_end(), OUTPUT_CHARS)
+}
+
+fn value_text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(text) => (!text.trim().is_empty()).then(|| text.clone()),
+        Value::Array(items) => {
+            if let Some(bytes) = items
+                .iter()
+                .map(|b| b.as_u64().and_then(|b| u8::try_from(b).ok()))
+                .collect::<Option<Vec<u8>>>()
+            {
+                let s = String::from_utf8_lossy(&bytes).into_owned();
+                return (!s.trim().is_empty()).then_some(s);
+            }
+            let parts: Vec<&str> = items
+                .iter()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .filter(|s| !s.trim().is_empty())
+                .collect();
+            (!parts.is_empty()).then(|| parts.join("\n"))
+        }
+        inner @ Value::Object(_) => object_output(inner),
+        _ => None,
+    }
 }
 
 fn object_output(value: &Value) -> Option<String> {
-    let found = ["output", "stdout", "content", "text", "stderr", "error"].iter().find_map(|name| {
-        let text = match field(value, name)? {
-            Value::String(text) => text.clone(),
-            // Grok Build sends what a search printed as a list of bytes.
-            Value::Array(bytes) => {
-                let bytes = bytes.iter().map(|b| b.as_u64().and_then(|b| u8::try_from(b).ok()));
-                String::from_utf8_lossy(&bytes.collect::<Option<Vec<u8>>>()?).into_owned()
-            }
-            inner @ Value::Object(_) => object_output(inner)?,
-            _ => return None,
-        };
-        (!text.trim().is_empty()).then_some(text)
+    let stdout = ["output", "stdout", "content", "text"]
+        .iter()
+        .find_map(|name| field(value, name).and_then(value_text));
+    let stderr = ["stderr", "error", "message"]
+        .iter()
+        .find_map(|name| field(value, name).and_then(value_text));
+    match (stdout, stderr) {
+        (Some(out), Some(err)) if out.trim() != err.trim() => {
+            return Some(format!("{}\n{}", out.trim_end(), err.trim_start()));
+        }
+        (Some(out), _) => return Some(out),
+        (None, Some(err)) => return Some(err),
+        (None, None) => {}
+    }
+    // Only treat empty output as intentionally silent when every key is a known tool envelope key
+    // (never wipe genuine JSON payloads that happen to contain an `exit_code` field).
+    const ENVELOPE_KEYS: &[&str] = &[
+        "output",
+        "stdout",
+        "stderr",
+        "content",
+        "text",
+        "error",
+        "message",
+        "exitcode",
+        "editsapplied",
+        "ok",
+        "success",
+        "status",
+        "type",
+        "durationms",
+        "metadata",
+    ];
+    let map = value.as_object()?;
+    let has_marker = ["exitcode", "editsapplied"].iter().any(|name| field(value, name).is_some());
+    let all_envelope = map.keys().all(|k| {
+        let norm: String = k.chars().filter(|c| *c != '_').map(|c| c.to_ascii_lowercase()).collect();
+        ENVELOPE_KEYS.contains(&norm.as_str())
     });
-    // Commands may print nothing, and the summary already says what an edit did.
-    let silent = || ["exitcode", "editsapplied"].iter().any(|name| field(value, name).is_some());
-    found.or_else(|| silent().then(String::new))
+    (has_marker && all_envelope).then(String::new)
 }
 
 /// `/usr/bin/bash -lc 'cargo test'` is just `cargo test` to the reader.
 fn unwrap_shell(command: &str) -> String {
-    let mut words = command.splitn(3, ' ');
-    if let (Some(shell), Some(flag), Some(rest)) = (words.next(), words.next(), words.next()) {
-        let shell = shell.rsplit('/').next().unwrap_or(shell);
-        if matches!(shell, "bash" | "zsh" | "sh" | "fish") && matches!(flag, "-lc" | "-c" | "-ic") {
-            let rest = rest.trim();
-            for quote in ['\'', '"'] {
-                if rest.len() >= 2 && rest.starts_with(quote) && rest.ends_with(quote) {
-                    return rest[1..rest.len() - 1].to_string();
+    let trimmed = command.trim();
+    let Some((shell, rest)) = trimmed.split_once(char::is_whitespace) else {
+        return command.to_string();
+    };
+    let rest = rest.trim_start();
+    let Some((flag, after)) = rest.split_once(char::is_whitespace) else {
+        return command.to_string();
+    };
+    let shell = shell.rsplit(['/', '\\']).next().unwrap_or(shell);
+    if matches!(shell, "bash" | "zsh" | "sh" | "fish") && matches!(flag, "-lc" | "-c" | "-ic") {
+        let body = after.trim();
+        for quote in ['\'', '"'] {
+            if body.len() >= 2 && body.starts_with(quote) && body.ends_with(quote) {
+                let inner = &body[1..body.len() - 1];
+                // Only unwrap when the outer quotes enclose a single quoted span.
+                let mut escaped = false;
+                let balanced = inner.chars().all(|c| {
+                    if escaped {
+                        escaped = false;
+                        return true;
+                    }
+                    if quote == '"' && c == '\\' {
+                        escaped = true;
+                        return true;
+                    }
+                    c != quote
+                });
+                if balanced {
+                    return inner.to_string();
                 }
             }
-            return rest.to_string();
         }
+        return body.to_string();
     }
     command.to_string()
 }
@@ -338,7 +470,15 @@ mod tests {
         assert_eq!(seen("list_dir", "/tmp/app"), "this folder");
         assert_eq!(seen("list_dir", &summarize("list_dir", &json!({}))), "this folder");
         assert_eq!(seen("Read", "/tmp/apple/a.rs"), "/tmp/apple/a.rs");
+        assert_eq!(seen("Read", "/var/tmp/app/main.rs"), "/var/tmp/app/main.rs");
         assert_eq!(seen("Bash", "ls /tmp/app/src"), "ls /tmp/app/src");
+    }
+
+    #[test]
+    fn tool_kind_matches_whole_tokens_only() {
+        assert_eq!(ToolKind::of("spreadsheet"), ToolKind::Other);
+        assert_eq!(ToolKind::of("rewrite_history"), ToolKind::Other);
+        assert_eq!(ToolKind::of("read_file"), ToolKind::Read);
     }
 
     #[test]
@@ -359,5 +499,9 @@ mod tests {
         assert_eq!(output_text(&json!({"type": "GrepSearch", "stdout": [], "exit_code": 1})), "");
         assert_eq!(output_text(&json!({"EditsApplied": {"old_string": "a", "new_string": "b"}})), "");
         assert_eq!(output_text(&json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}])), "a\nb");
+        assert_eq!(
+            output_text(&json!({"stdout": "out", "stderr": "err", "exit_code": 1})),
+            "out\nerr"
+        );
     }
 }
