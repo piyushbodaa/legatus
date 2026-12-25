@@ -36,6 +36,11 @@ jobs:
         working-directory: Legatus.piyushbodaa.com
     steps:
       - uses: actions/checkout@v4
+      - name: Verify install script
+        working-directory: .
+        run: |
+          sh -n install.sh
+          diff -u install.sh Legatus.piyushbodaa.com/public/install.sh
       - uses: actions/setup-node@v4
         with:
           node-version: '22'

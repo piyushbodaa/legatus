@@ -1,0 +1,88 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'install.sh'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'backend/Cargo.toml'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.2.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (x86_64-unknown-linux-musl)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install musl toolchain
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Build static Linux x86_64 binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          RUSTFLAGS: '-C target-feature=+crt-static'
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl
+      - name: Verify binary
+        run: |
+          bin="target/x86_64-unknown-linux-musl/release/legatus"
+          file "$bin"
+          file "$bin" | grep -Eq "statically linked|static-pie linked"
+          if ldd "$bin" 2>&1 | grep -Eq "libc\.so|libstdc\+\+\.so"; then
+            echo "ERROR: expected static musl binary with no glibc dependency" >&2
+            ldd "$bin" >&2 || true
+            exit 1
+          fi
+          "$bin" --version
+      - name: Package tarball
+        run: |
+          mkdir -p dist
+          tar -C target/x86_64-unknown-linux-musl/release -czf dist/legatus-x86_64-unknown-linux-musl.tar.gz legatus
+      - uses: actions/upload-artifact@v4
+        with:
+          name: legatus-x86_64-unknown-linux-musl
+          path: dist/legatus-x86_64-unknown-linux-musl.tar.gz
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA-256 checksums
+        working-directory: dist
+        run: sha256sum legatus-*.tar.gz > checksums.txt
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/legatus-*.tar.gz dist/checksums.txt --clobber
+          else
+            gh release create "$RELEASE_TAG" dist/legatus-*.tar.gz dist/checksums.txt \
+              --title "Legatus $RELEASE_TAG" \
+              --generate-notes
+          fi

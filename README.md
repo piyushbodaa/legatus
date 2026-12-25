@@ -12,11 +12,17 @@ You give one order. Legatus splits the work between Claude Code, Codex, Grok Bui
 
 ## Install
 
-You need [Rust](https://rustup.rs) 1.89 or newer, and at least one agent CLI that is installed and signed in.
+You need at least one agent CLI that is installed and signed in.
 
 ```sh
-cargo install --git https://github.com/piyushbodaa/legatus --locked
+curl -fsSL https://legatus.piyushbodaa.com/install | sh
 legatus
+```
+
+Or build from source with [Rust](https://rustup.rs) 1.89+:
+
+```sh
+cargo install --quiet --locked --git https://github.com/piyushbodaa/legatus
 ```
 
 To look around first, run `legatus drill`. It plays a whole campaign with simulated agents. Nothing is read or changed.
