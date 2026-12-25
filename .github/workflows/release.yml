@@ -39,11 +39,11 @@ jobs:
             musl: true
             cc_env: CC_aarch64_unknown_linux_musl
             smoke: true
-          - os: macos-15
+          - os: macos-latest
             target: aarch64-apple-darwin
             musl: false
             smoke: true
-          - os: macos-15
+          - os: macos-latest
             target: x86_64-apple-darwin
             musl: false
             smoke: false
