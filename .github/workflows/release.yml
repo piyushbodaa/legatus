@@ -4,6 +4,13 @@ on:
   push:
     tags:
       - 'v*'
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'install.sh'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'backend/Cargo.toml'
   workflow_dispatch:
     inputs:
       tag:
@@ -12,7 +19,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -22,22 +29,57 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            musl: true
+            cc_env: CC_x86_64_unknown_linux_musl
+            smoke: true
           - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
+            target: aarch64-unknown-linux-musl
+            musl: true
+            cc_env: CC_aarch64_unknown_linux_musl
+            smoke: true
           - os: macos-15
             target: aarch64-apple-darwin
+            musl: false
+            smoke: true
           - os: macos-15
             target: x86_64-apple-darwin
+            musl: false
+            smoke: false
     steps:
       - uses: actions/checkout@v4
+      - name: Install musl toolchain
+        if: matrix.musl
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '12.0'
+        run: |
+          if [ "${{ matrix.musl }}" = "true" ]; then
+            export "${{ matrix.cc_env }}=musl-gcc"
+            export RUSTFLAGS="-C target-feature=+crt-static"
+          fi
+          cargo build --release --locked --target ${{ matrix.target }}
+      - name: Verify binary
+        run: |
+          bin="target/${{ matrix.target }}/release/legatus"
+          file "$bin"
+          if [ "${{ matrix.musl }}" = "true" ]; then
+            file "$bin" | grep -Eq "statically linked|static-pie linked"
+            if ldd "$bin" 2>&1 | grep -Eq "libc\.so|libstdc\+\+\.so"; then
+              echo "ERROR: expected static musl binary with no glibc dependency" >&2
+              ldd "$bin" >&2 || true
+              exit 1
+            fi
+          fi
+          if [ "${{ matrix.smoke }}" = "true" ]; then
+            "$bin" --version
+          fi
       - name: Package tarball
         run: |
           mkdir -p dist
@@ -50,6 +92,9 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: build
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

@@ -32,20 +32,43 @@ fi
 
 TMPDIR_WORK=""
 BG_PID=""
+INTERRUPTED=0
+STAGE_BIN=""
+INSTALLED_VIA=""
 
 cleanup() {
   if [ -n "$BG_PID" ]; then
     kill "$BG_PID" 2>/dev/null || true
     wait "$BG_PID" 2>/dev/null || true
+    BG_PID=""
   fi
   if [ "$IS_TTY" -eq 1 ]; then
+    if [ "$INTERRUPTED" -eq 1 ]; then
+      printf '\r\033[2K'
+    fi
     printf '%b' "$SHOW_CURSOR"
   fi
   if [ -n "$TMPDIR_WORK" ] && [ -d "$TMPDIR_WORK" ]; then
     rm -rf "$TMPDIR_WORK"
+    TMPDIR_WORK=""
   fi
 }
-trap cleanup EXIT INT TERM
+
+on_int() {
+  INTERRUPTED=1
+  cleanup
+  exit 130
+}
+
+on_term() {
+  INTERRUPTED=1
+  cleanup
+  exit 143
+}
+
+trap cleanup EXIT
+trap on_int INT
+trap on_term TERM
 
 say()  { printf '  %b\n' "$*"; }
 ok()   { printf '  %b✓%b %b\n' "$GREEN" "$RESET" "$*"; }
@@ -56,6 +79,14 @@ short_path() {
   case "$1" in
     "$HOME")   printf '~' ;;
     "$HOME"/*) printf '~/%s' "${1#"$HOME"/}" ;;
+    *)         printf '%s' "$1" ;;
+  esac
+}
+
+path_for_export() {
+  case "$1" in
+    "$HOME")   printf '$HOME' ;;
+    "$HOME"/*) printf '$HOME/%s' "${1#"$HOME"/}" ;;
     *)         printf '%s' "$1" ;;
   esac
 }
@@ -106,6 +137,9 @@ run_step() {
     rc=$?
   fi
   BG_PID=""
+  if [ "$INTERRUPTED" -eq 1 ] || [ "$rc" -eq 130 ] || [ "$rc" -eq 143 ]; then
+    exit "$rc"
+  fi
   return "$rc"
 }
 
@@ -137,8 +171,8 @@ detect_platform() {
   PLATFORM="${os_label}-${arch_label}"
 
   case "${os_label}:${arch_label}" in
-    linux:x86_64) TARGET="x86_64-unknown-linux-gnu" ;;
-    linux:arm64)  TARGET="aarch64-unknown-linux-gnu" ;;
+    linux:x86_64) TARGET="x86_64-unknown-linux-musl" ;;
+    linux:arm64)  TARGET="aarch64-unknown-linux-musl" ;;
     macos:arm64)  TARGET="aarch64-apple-darwin" ;;
     macos:x86_64) TARGET="x86_64-apple-darwin" ;;
     *)            TARGET="" ;;
@@ -168,12 +202,22 @@ choose_install_dir() {
   INSTALL_DIR="$HOME/.local/bin"
 }
 
-path_for_export() {
-  case "$1" in
-    "$HOME")   printf '$HOME' ;;
-    "$HOME"/*) printf '$HOME/%s' "${1#"$HOME"/}" ;;
-    *)         printf '%s' "$1" ;;
-  esac
+check_install_dir() {
+  if [ -e "$INSTALL_DIR" ]; then
+    [ -d "$INSTALL_DIR" ] || die "$(short_path "$INSTALL_DIR") exists and is not a directory."
+    [ -w "$INSTALL_DIR" ] || die "Cannot write to $(short_path "$INSTALL_DIR"). Check permissions or set LEGATUS_INSTALL_DIR."
+    return 0
+  fi
+
+  parent="$INSTALL_DIR"
+  while [ ! -e "$parent" ]; do
+    next=$(dirname "$parent")
+    [ "$next" = "$parent" ] && break
+    parent="$next"
+  done
+  if [ ! -d "$parent" ] || [ ! -w "$parent" ]; then
+    die "Cannot create $(short_path "$INSTALL_DIR"). Check permissions or set LEGATUS_INSTALL_DIR."
+  fi
 }
 
 sha256_file() {
@@ -213,12 +257,25 @@ resolve_latest_tag() {
 
 install_binary() {
   src="$1"
-  mkdir -p "$INSTALL_DIR"
+  [ -f "$src" ] || die "Built binary was not found at ${src}."
+  mkdir -p "$INSTALL_DIR" 2>/dev/null || die "Cannot create $(short_path "$INSTALL_DIR"). Check permissions or set LEGATUS_INSTALL_DIR."
+
   dest="$INSTALL_DIR/$BIN"
   tmp_dest="$INSTALL_DIR/.${BIN}.tmp.$$"
-  cp "$src" "$tmp_dest"
-  chmod 755 "$tmp_dest"
-  mv -f "$tmp_dest" "$dest"
+
+  cp "$src" "$tmp_dest" 2>/dev/null || {
+    rm -f "$tmp_dest" 2>/dev/null || true
+    die "Cannot write to $(short_path "$INSTALL_DIR"). Check permissions or set LEGATUS_INSTALL_DIR."
+  }
+  chmod 755 "$tmp_dest" 2>/dev/null || {
+    rm -f "$tmp_dest" 2>/dev/null || true
+    die "Cannot make $(short_path "$dest") executable."
+  }
+  mv -f "$tmp_dest" "$dest" 2>/dev/null || {
+    rm -f "$tmp_dest" 2>/dev/null || true
+    die "Cannot install to $(short_path "$dest"). Check permissions or set LEGATUS_INSTALL_DIR."
+  }
+  [ -x "$dest" ] || die "Install failed: $(short_path "$dest") is not executable."
 }
 
 try_prebuilt() {
@@ -232,8 +289,9 @@ try_prebuilt() {
   sums="$TMPDIR_WORK/checksums.txt"
 
   run_step "Downloading legatus ${tag} (${PLATFORM})…" "$TMPDIR_WORK/dl.log" \
-    sh -c 'curl -fsSL "$1" -o "$2" && curl -fsSL "$3" -o "$4"' \
-    _ "${base_url}/${asset}" "$archive" "${base_url}/checksums.txt" "$sums" || return 1
+    curl -fsSL "${base_url}/${asset}" -o "$archive" || return 1
+  run_step "Verifying checksum…" "$TMPDIR_WORK/sum.log" \
+    curl -fsSL "${base_url}/checksums.txt" -o "$sums" || return 1
 
   expected=$(awk -v f="$asset" '$2 == f || $2 == "*" f { print $1; exit }' "$sums")
   if [ -z "$expected" ]; then
@@ -247,12 +305,12 @@ try_prebuilt() {
 
   tar -xzf "$archive" -C "$TMPDIR_WORK" || return 1
   [ -f "$TMPDIR_WORK/$BIN" ] || return 1
-  chmod 755 "$TMPDIR_WORK/$BIN"
+  chmod 755 "$TMPDIR_WORK/$BIN" || return 1
 
-  # Ensure the downloaded binary actually executes on this system (e.g. glibc compatibility).
+  # Ensure the downloaded binary actually executes on this system.
   "$TMPDIR_WORK/$BIN" --version >/dev/null 2>&1 || return 1
 
-  install_binary "$TMPDIR_WORK/$BIN"
+  STAGE_BIN="$TMPDIR_WORK/$BIN"
   INSTALLED_VIA="$PLATFORM"
   return 0
 }
@@ -283,7 +341,7 @@ build_from_source() {
       }
   fi
 
-  install_binary "$stage/bin/$BIN"
+  STAGE_BIN="$stage/bin/$BIN"
   INSTALLED_VIA="${PLATFORM}, built from source"
 }
 
@@ -302,6 +360,7 @@ main() {
 
   detect_platform
   choose_install_dir
+  check_install_dir
   TMPDIR_WORK=$(mktemp -d 2>/dev/null || mktemp -d -t legatus)
 
   printf '\n  %b▛▜%b %bLegatus%b\n\n' "$RED" "$RESET" "$BOLD" "$RESET"
@@ -309,6 +368,8 @@ main() {
   if ! try_prebuilt; then
     build_from_source
   fi
+
+  install_binary "$STAGE_BIN"
 
   dest="$INSTALL_DIR/$BIN"
   ver=$("$dest" --version 2>/dev/null | awk '{ print $2 }' || true)
