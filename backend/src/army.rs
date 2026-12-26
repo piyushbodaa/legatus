@@ -148,6 +148,11 @@ pub struct Army {
 }
 
 impl Army {
+    /// Build an `Army` purely from configuration metadata (names and colors) without probing `$PATH`.
+    pub fn from_config_only(config: &LegatusConfig) -> Self {
+        Self::muster(config, &[])
+    }
+
     pub fn muster(config: &LegatusConfig, statuses: &[ProviderStatus]) -> Self {
         let ready: HashMap<&str, bool> = statuses
             .iter()
@@ -253,7 +258,17 @@ impl Army {
 }
 
 fn stands_in_for(provider: &str) -> Option<ProviderKind> {
-    LegatusConfig::default().providers.get(provider).map(|p| p.kind)
+    Some(match provider {
+        "grok-cli" => ProviderKind::GrokCli,
+        "claude-cli" | "claude-cli-opus" => ProviderKind::ClaudeCli,
+        "codex-cli" | "codex-cli-high" => ProviderKind::CodexCli,
+        "agy-cli" => ProviderKind::AgyCli,
+        "muse-cli" | "muse-cli-echo" => ProviderKind::MuseCli,
+        "hermes-cli" => ProviderKind::HermesCli,
+        "opencode-cli" => ProviderKind::OpencodeCli,
+        "mock" => ProviderKind::Mock,
+        _ => return None,
+    })
 }
 
 /// How orders are carried out until you say otherwise.

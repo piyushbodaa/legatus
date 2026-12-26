@@ -155,12 +155,14 @@ fn list(app: &mut App, area: Rect, buf: &mut Buffer) {
     }
     let shown = if count > room { room - 1 } else { count };
     let first = app.picked.map_or(0, |p| (p + 1).saturating_sub(shown)).min(count - shown);
+    let now = Utc::now();
+    let app_folder = app.folder.display().to_string();
     for (row, campaign) in app.camp.iter().enumerate().skip(first).take(shown) {
         let line = Rect::new(area.x, area.y + 1 + (row - first) as u16, area.width, 1);
         if app.picked == Some(row) {
             ground(buf, line, theme::HOVER);
         }
-        entry(app, campaign, row, line, buf);
+        entry(app, campaign, row, line, now, &app_folder, buf);
         app.places.rows.push((line, Hit::Campaign(row)));
     }
     if count > room {
@@ -170,7 +172,15 @@ fn list(app: &mut App, area: Rect, buf: &mut Buffer) {
     }
 }
 
-fn entry(app: &App, campaign: &CampaignSummary, row: usize, line: Rect, buf: &mut Buffer) {
+fn entry(
+    app: &App,
+    campaign: &CampaignSummary,
+    row: usize,
+    line: Rect,
+    now: chrono::DateTime<Utc>,
+    app_folder: &str,
+    buf: &mut Buffer,
+) {
     let running = is_running(campaign);
     let unread = app.unread.contains(&campaign.id);
     let mark = match campaign.status.as_str() {
@@ -192,7 +202,7 @@ fn entry(app: &App, campaign: &CampaignSummary, row: usize, line: Rect, buf: &mu
         }
         right = right.saturating_sub(wide + 2);
     };
-    let seconds = (Utc::now() - campaign.updated_at).num_seconds();
+    let seconds = (now - campaign.updated_at).num_seconds();
     column(4, vec![span(age(seconds), theme::DIM)], true, buf);
     if line.width >= 72 {
         let who = match (campaign.agents, campaign.working) {
@@ -210,7 +220,7 @@ fn entry(app: &App, campaign: &CampaignSummary, row: usize, line: Rect, buf: &mu
     let color = if picked || unread { theme::BRIGHT } else if running { theme::TEXT } else { theme::SOFT };
     let room = right.saturating_sub(line.x + 4) as usize;
     // A campaign from another folder says which one.
-    let folder = campaign.working_dir.as_deref().filter(|f| *f != app.folder.display().to_string());
+    let folder = campaign.working_dir.as_deref().filter(|f| *f != app_folder);
     let folder = folder.and_then(|f| f.rsplit('/').find(|p| !p.is_empty())).filter(|f| room > width(f) + 30);
     let title = fit(&campaign.title, room.saturating_sub(folder.map_or(0, |f| width(f) + 2)));
     let title = if picked || unread { strong(title, color) } else { span(title, color) };

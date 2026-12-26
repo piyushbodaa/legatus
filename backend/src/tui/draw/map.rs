@@ -1,10 +1,10 @@
 //! The map. For a mission it shows who waits for whom, from the plan on the left to the
 //! report on the right. On a board it shows who has spoken to whom.
 
-use super::{activity, clear, cohort_color, cohort_name, ground, mark, put, span, strong};
+use super::{activity, clear, cohort_color, cohort_name, ground, mark_state, put, span, strong};
 use crate::tui::app::{App, Hit};
 use crate::tui::legion::{braille, dot};
-use crate::tui::model::{Agent, Campaign, Phase, State};
+use crate::tui::model::{Campaign, Phase, State};
 use crate::tui::motion::duration;
 use crate::tui::text::{fit, width};
 use crate::tui::theme::{self, mix};
@@ -107,7 +107,7 @@ pub fn draw(app: &mut App, area: Rect, buf: &mut Buffer) {
             ground(buf, air, theme::HOVER);
         }
         let sign = match agent {
-            Some(agent) => mark(app, &Agent { state: node.state, provider: agent.provider.clone(), ..Default::default() }, seed(node)),
+            Some(agent) => mark_state(app, node.state, cohort_color(&app.army, agent), seed(node)),
             None => span("❯", theme::BRIGHT),
         };
         let color = match node.state {
@@ -145,15 +145,38 @@ fn layers(app: &App, campaign: &Campaign, field: Rect) -> (Vec<Node>, Vec<Way>) 
     let tasks: Vec<usize> = ours.iter().copied().filter(|i| !campaign.agents[*i].commands).collect();
     let commander = ours.iter().copied().find(|i| campaign.agents[*i].commands);
 
-    let before = |i: usize| -> Vec<usize> {
-        let after = &campaign.agents[i].after;
-        (0..tasks.len()).filter(|t| after.contains(&campaign.agents[tasks[*t]].key)).collect()
-    };
+    let task_by_key: std::collections::HashMap<&str, usize> = tasks
+        .iter()
+        .enumerate()
+        .map(|(idx, &agent_i)| (campaign.agents[agent_i].key.as_str(), idx))
+        .collect();
+    let deps_of: Vec<Vec<usize>> = tasks
+        .iter()
+        .map(|&agent_i| {
+            campaign.agents[agent_i]
+                .after
+                .iter()
+                .filter_map(|k| task_by_key.get(k.as_str()).copied())
+                .collect()
+        })
+        .collect();
     let mut depth = vec![0usize; tasks.len()];
-    // As many rounds as there are tasks settle any order they come in.
+    // Relax layers until convergence (at most `tasks.len()` passes).
     for _ in 0..tasks.len() {
+        let mut changed = false;
         for t in 0..tasks.len() {
-            depth[t] = before(tasks[t]).into_iter().map(|b| (depth[b] + 1).min(tasks.len())).max().unwrap_or(0);
+            let next = deps_of[t]
+                .iter()
+                .map(|&b| (depth[b] + 1).min(tasks.len()))
+                .max()
+                .unwrap_or(0);
+            if next != depth[t] {
+                depth[t] = next;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
         }
     }
 
@@ -189,12 +212,15 @@ fn layers(app: &App, campaign: &Campaign, field: Rect) -> (Vec<Node>, Vec<Way>) 
         }
     }
     let way = |from, to| Way { from, to, bend: 0.0 };
-    for (t, i) in tasks.iter().enumerate() {
-        let needs = before(*i);
+    let mut has_dependent = vec![false; tasks.len()];
+    for (t, needs) in deps_of.iter().enumerate() {
         if needs.is_empty() && commander.is_some() {
             ways.push(way(0, first + t));
         }
-        ways.extend(needs.into_iter().map(|b| way(first + b, first + t)));
+        for &b in needs {
+            has_dependent[b] = true;
+            ways.push(way(first + b, first + t));
+        }
     }
     if let Some(i) = commander.filter(|_| !tasks.is_empty()) {
         let state = match campaign.phase {
@@ -205,8 +231,7 @@ fn layers(app: &App, campaign: &Campaign, field: Rect) -> (Vec<Node>, Vec<Way>) 
         let last = nodes.len();
         let who = cohort_name(&app.army, &campaign.agents[i]);
         nodes.push(Node::new("report".into(), who, Some(i), state));
-        for t in 0..tasks.len() {
-            let needed = tasks.iter().any(|i| before(*i).contains(&t));
+        for (t, &needed) in has_dependent.iter().enumerate() {
             if !needed {
                 ways.push(way(first + t, last));
             }

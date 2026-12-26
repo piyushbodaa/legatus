@@ -25,40 +25,60 @@ pub enum ToolKind {
 
 impl ToolKind {
     pub fn of(name: &str) -> Self {
+        // Fast zero-allocation tokenization into stack buffers for the vast majority of tool names.
+        let mut flat = [0u8; 96];
+        let mut flat_len = 0usize;
+        let mut tok_ranges = [(0usize, 0usize); 16];
+        let mut tok_count = 0usize;
+        let mut tok_start = 0usize;
+        let mut in_tok = false;
+        let mut prev_lower = false;
+
+        if name.is_ascii() && name.len() <= flat.len() {
+            for &b in name.as_bytes() {
+                if !b.is_ascii_alphanumeric() {
+                    if in_tok && tok_count < tok_ranges.len() {
+                        tok_ranges[tok_count] = (tok_start, flat_len);
+                        tok_count += 1;
+                    }
+                    in_tok = false;
+                    prev_lower = false;
+                    continue;
+                }
+                if b.is_ascii_uppercase() && prev_lower && in_tok {
+                    if tok_count < tok_ranges.len() {
+                        tok_ranges[tok_count] = (tok_start, flat_len);
+                        tok_count += 1;
+                    }
+                    tok_start = flat_len;
+                } else if !in_tok {
+                    tok_start = flat_len;
+                    in_tok = true;
+                }
+                prev_lower = b.is_ascii_lowercase() || b.is_ascii_digit();
+                flat[flat_len] = b.to_ascii_lowercase();
+                flat_len += 1;
+            }
+            if in_tok && tok_count < tok_ranges.len() {
+                tok_ranges[tok_count] = (tok_start, flat_len);
+                tok_count += 1;
+            }
+            let n = std::str::from_utf8(&flat[..flat_len]).unwrap_or("");
+            let tokens = &tok_ranges[..tok_count];
+            let has_word = |words: &[&str]| {
+                words
+                    .iter()
+                    .any(|w| tokens.iter().any(|&(s, e)| &n[s..e] == *w))
+            };
+            let has_phrase = |phrases: &[&str]| phrases.iter().any(|p| n.contains(p));
+            return classify_tool(n, has_word, has_phrase);
+        }
+
         let tokens = split_tokens(name);
         let n: String = tokens.concat();
         let has_word = |words: &[&str]| words.iter().any(|w| tokens.iter().any(|t| t == w));
         let has_phrase = |phrases: &[&str]| phrases.iter().any(|p| n.contains(p));
-
-        // The order matters: `todo_write` is a plan, `web_search` is not a file search.
-        if has_word(&["todo", "todos"]) || has_phrase(&["updateplan", "exitplan"]) {
-            Self::Plan
-        } else if has_word(&["fetch", "browse", "webfetch", "websearch"])
-            || has_phrase(&["websearch", "searchweb", "readurl", "openurl"])
-        {
-            Self::Fetch
-        } else if has_word(&["bash", "shell", "terminal", "exec"])
-            || has_phrase(&["runcommand", "commandexecution", "shelltool", "terminaltool"])
-            || matches!(n.as_str(), "execute" | "executecommand" | "run")
-        {
-            Self::Run
-        } else if has_word(&["edit", "patch", "replace", "applypatch"])
-            || has_phrase(&["filechange", "updatefile", "replacefile", "multireplace", "editfile"])
-        {
-            Self::Edit
-        } else if has_word(&["write"]) || has_phrase(&["createfile", "writefile", "writetofile"]) {
-            Self::Write
-        } else if has_phrase(&["listdir", "listfiles"]) || matches!(n.as_str(), "ls" | "list") {
-            Self::List
-        } else if has_word(&["grep", "glob", "search", "find"]) {
-            Self::Search
-        } else if has_word(&["read", "view"]) || has_phrase(&["fileread", "getfile", "readfile", "viewfile"]) {
-            Self::Read
-        } else if has_word(&["subagent", "delegate", "task", "agent"]) {
-            Self::Delegate
-        } else {
-            Self::Other
-        }
+        classify_tool(&n, has_word, has_phrase)
     }
 
     /// "Running" while it happens, "Ran" once it is over.
@@ -85,6 +105,42 @@ impl ToolKind {
             (Self::Other, false) => "Using",
             (Self::Other, true) => "Used",
         }
+    }
+}
+
+fn classify_tool(
+    n: &str,
+    has_word: impl Fn(&[&str]) -> bool,
+    has_phrase: impl Fn(&[&str]) -> bool,
+) -> ToolKind {
+    // The order matters: `todo_write` is a plan, `web_search` is not a file search.
+    if has_word(&["todo", "todos"]) || has_phrase(&["updateplan", "exitplan"]) {
+        ToolKind::Plan
+    } else if has_word(&["fetch", "browse", "webfetch", "websearch"])
+        || has_phrase(&["websearch", "searchweb", "readurl", "openurl"])
+    {
+        ToolKind::Fetch
+    } else if has_word(&["bash", "shell", "terminal", "exec"])
+        || has_phrase(&["runcommand", "commandexecution", "shelltool", "terminaltool"])
+        || matches!(n, "execute" | "executecommand" | "run")
+    {
+        ToolKind::Run
+    } else if has_word(&["edit", "patch", "replace", "applypatch"])
+        || has_phrase(&["filechange", "updatefile", "replacefile", "multireplace", "editfile"])
+    {
+        ToolKind::Edit
+    } else if has_word(&["write"]) || has_phrase(&["createfile", "writefile", "writetofile"]) {
+        ToolKind::Write
+    } else if has_phrase(&["listdir", "listfiles"]) || matches!(n, "ls" | "list") {
+        ToolKind::List
+    } else if has_word(&["grep", "glob", "search", "find"]) {
+        ToolKind::Search
+    } else if has_word(&["read", "view"]) || has_phrase(&["fileread", "getfile", "readfile", "viewfile"]) {
+        ToolKind::Read
+    } else if has_word(&["subagent", "delegate", "task", "agent"]) {
+        ToolKind::Delegate
+    } else {
+        ToolKind::Other
     }
 }
 

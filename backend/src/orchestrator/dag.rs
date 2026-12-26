@@ -2,18 +2,19 @@ use crate::blackboard::Blackboard;
 use crate::error::{LegatusError, Result};
 use crate::events::EventBus;
 use crate::models::{
-    AgentRun, CriticVerdict, Mission, SwarmEvent, SwarmEventKind, TaskNode, TaskNodeSpec,
-    TaskStatus,
+    AgentMessage, AgentRun, CriticVerdict, Mission, SwarmEvent, SwarmEventKind, TaskNode,
+    TaskNodeSpec, TaskStatus, UsageStats,
 };
 use crate::orchestrator::prompts;
 use crate::providers::tool::ToolKind;
 use crate::providers::{BackendRequest, StreamSignal, StreamSink};
 use crate::router::ModelRouter;
-use crate::store::Store;
+use crate::store::{Store, TaskFinishBatchItem};
 use chrono::Utc;
 use parking_lot::Mutex;
-use serde_json::json;
-use std::collections::{HashMap, HashSet, VecDeque};
+use serde_json::{Value, json};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -105,9 +106,19 @@ pub struct DagRunContext {
     pub cancel: CancellationToken,
 }
 
+struct PendingPersist {
+    run: Option<AgentRun>,
+    usage: Option<UsageStats>,
+    bb_directives: Vec<(String, Value, String)>,
+    messages: Vec<AgentMessage>,
+    events: Vec<SwarmEvent>,
+}
+
 struct TaskOutcome {
     task: TaskNode,
     spawned: Vec<TaskNodeSpec>,
+    /// Deferred persistence payload so concurrently finishing tasks commit in ONE transaction.
+    pending_persist: Option<PendingPersist>,
 }
 
 /// A task as part of a mission. If it does not say who takes it, whoever works on the
@@ -119,6 +130,36 @@ pub fn node(mission: &Mission, mut spec: TaskNodeSpec) -> TaskNode {
     TaskNode::from_spec(&mission.id, spec)
 }
 
+/// Write down what tasks have finished with, in one transaction, and tell whoever is watching.
+fn record_finished(mission: &Mission, finished: &[TaskOutcome], ctx: &DagRunContext) -> Result<()> {
+    let with_record = || finished.iter().filter_map(|o| Some((&o.task, o.pending_persist.as_ref()?)));
+    let items: Vec<TaskFinishBatchItem<'_>> = with_record()
+        .map(|(task, p)| TaskFinishBatchItem {
+            task,
+            run: p.run.as_ref(),
+            usage: p.usage.as_ref(),
+            bb_directives: &p.bb_directives,
+            messages: &p.messages,
+            events: &p.events,
+        })
+        .collect();
+    if items.is_empty() {
+        return Ok(());
+    }
+    let written = ctx.store.record_tasks_finish_batch(&mission.id, &items)?;
+    if ctx.events.has_subscribers() {
+        for ((_, p), entries) in with_record().zip(&written) {
+            for entry in entries {
+                ctx.events.emit_live_only(Blackboard::build_blackboard_event(&mission.id, entry));
+            }
+            for event in &p.events {
+                ctx.events.emit_live_only(event.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Executes a mission's DAG concurrently with bounded parallelism, dependency context injection,
 /// live CLI/model streaming telemetry, critic verification loops, and dynamic sub-task spawning.
 pub async fn execute_dag(
@@ -126,10 +167,10 @@ pub async fn execute_dag(
     initial_tasks: Vec<TaskNode>,
     ctx: DagRunContext,
 ) -> Result<Vec<TaskNode>> {
-    // Persist initial task states and notify subscribers, in the order of the plan.
-    for task in &initial_tasks {
-        ctx.store.upsert_task(task)?;
-        ctx.events.emit(
+    // Persist all initial task states and queued events in a single SQLite transaction.
+    let initial_events: Vec<SwarmEvent> = initial_tasks
+        .iter()
+        .map(|task| {
             SwarmEvent::new(
                 &mission.id,
                 SwarmEventKind::TaskQueued,
@@ -143,12 +184,32 @@ pub async fn execute_dag(
                 "role": task.role,
                 "route": task.route,
                 "depends_on": task.depends_on,
-            })),
-        );
+            }))
+        })
+        .collect();
+    ctx.store.upsert_tasks_and_events(&initial_tasks, &initial_events)?;
+    for ev in initial_events {
+        ctx.events.emit_live_only(ev);
     }
 
-    let mut tasks: HashMap<String, TaskNode> =
-        initial_tasks.into_iter().map(|t| (t.key.clone(), t)).collect();
+    let mut tasks: HashMap<String, TaskNode> = HashMap::with_capacity(initial_tasks.len());
+    let mut dependents: HashMap<String, Vec<String>> = HashMap::with_capacity(initial_tasks.len());
+    let mut remaining_deps: HashMap<String, usize> = HashMap::with_capacity(initial_tasks.len());
+    let mut ready_heap: BinaryHeap<(i32, Reverse<String>)> = BinaryHeap::new();
+    let mut skip_queue: VecDeque<String> = VecDeque::new();
+
+    for task in initial_tasks {
+        let key = task.key.clone();
+        let dep_count = task.depends_on.len();
+        for dep in &task.depends_on {
+            dependents.entry(dep.clone()).or_default().push(key.clone());
+        }
+        remaining_deps.insert(key.clone(), dep_count);
+        if dep_count == 0 {
+            ready_heap.push((task.priority, Reverse(key.clone())));
+        }
+        tasks.insert(key, task);
+    }
 
     let max_conc = mission.max_concurrency.max(1);
     let mut in_flight: HashSet<String> = HashSet::new();
@@ -158,21 +219,26 @@ pub async fn execute_dag(
     loop {
         if ctx.cancel.is_cancelled() {
             // Give sibling tasks sharing `ctx.cancel` a brief window to stop their CLIs gracefully.
+            let mut finished: Vec<TaskOutcome> = Vec::new();
             let _ = tokio::time::timeout(std::time::Duration::from_millis(500), async {
                 while let Some(res) = join_set.join_next().await {
-                    if let Ok(outcome) = res {
-                        tasks.insert(outcome.task.key.clone(), outcome.task);
-                    }
+                    finished.extend(res.ok());
                 }
             })
             .await;
+            let _ = record_finished(mission, &finished, &ctx);
+            tasks.extend(finished.into_iter().map(|o| (o.task.key.clone(), o.task)));
             join_set.abort_all();
+            let mut cancelled_batch = Vec::new();
             for task in tasks.values_mut() {
                 if !task.status.is_terminal() {
                     task.status = TaskStatus::Cancelled;
                     task.completed_at = Some(Utc::now());
-                    let _ = ctx.store.upsert_task(task);
+                    cancelled_batch.push(task.clone());
                 }
+            }
+            if !cancelled_batch.is_empty() {
+                let _ = ctx.store.upsert_tasks_and_events(&cancelled_batch, &[]);
             }
             return Err(LegatusError::Cancelled(format!(
                 "mission '{}' cancelled during DAG execution",
@@ -180,58 +246,61 @@ pub async fn execute_dag(
             )));
         }
 
-        // 1. Mark tasks whose dependencies failed/skipped as Skipped, then those that waited
-        // for these, until nobody is left waiting for something that will never come.
-        loop {
-            let gone = |dep: &String| {
-                tasks.get(dep).is_some_and(|d| {
-                    matches!(d.status, TaskStatus::Failed | TaskStatus::Skipped | TaskStatus::Cancelled)
-                })
-            };
-            let skipped = tasks
-                .values()
-                .find(|t| t.status == TaskStatus::Pending && t.depends_on.iter().any(gone))
-                .map(|t| t.key.clone());
-            let Some(key) = skipped else { break };
-            if let Some(t) = tasks.get_mut(&key) {
-                t.status = TaskStatus::Skipped;
-                t.error = Some("skipped due to failed upstream dependency".to_string());
-                t.completed_at = Some(Utc::now());
-                let _ = ctx.store.upsert_task(t);
-                ctx.events.emit(
-                    SwarmEvent::new(
-                        &mission.id,
-                        SwarmEventKind::TaskFailed,
-                        format!("Skipped task '{}' because an upstream dependency failed", t.key),
-                    )
-                    .with_task(&t.id)
-                    .with_agent(&t.key),
-                );
+        // 1. Propagate skips in O(V + E) through the reverse-dependency adjacency list.
+        if !skip_queue.is_empty() {
+            let mut skipped_tasks = Vec::new();
+            let mut skipped_events = Vec::new();
+            while let Some(failed_key) = skip_queue.pop_front() {
+                if let Some(children) = dependents.get(&failed_key) {
+                    for child_key in children {
+                        if let Some(t) = tasks.get_mut(child_key)
+                            && t.status == TaskStatus::Pending
+                        {
+                            t.status = TaskStatus::Skipped;
+                            t.error = Some("skipped due to failed upstream dependency".to_string());
+                            t.completed_at = Some(Utc::now());
+                            skipped_events.push(
+                                SwarmEvent::new(
+                                    &mission.id,
+                                    SwarmEventKind::TaskFailed,
+                                    format!(
+                                        "Skipped task '{}' because an upstream dependency failed",
+                                        t.key
+                                    ),
+                                )
+                                .with_task(&t.id)
+                                .with_agent(&t.key),
+                            );
+                            skipped_tasks.push(t.clone());
+                            skip_queue.push_back(child_key.clone());
+                        }
+                    }
+                }
+            }
+            if !skipped_tasks.is_empty() {
+                let _ = ctx
+                    .store
+                    .upsert_tasks_and_events(&skipped_tasks, &skipped_events);
+                for ev in skipped_events {
+                    ctx.events.emit_live_only(ev);
+                }
             }
         }
 
-        // 2. Identify ready tasks (Pending + all dependencies Completed), ordered by priority desc.
-        let mut ready_keys: Vec<(i32, String)> = tasks
-            .iter()
-            .filter(|(k, t)| {
-                t.status == TaskStatus::Pending
-                    && !in_flight.contains(*k)
-                    && t.depends_on.iter().all(|dep| {
-                        tasks
-                            .get(dep)
-                            .is_some_and(|d| d.status == TaskStatus::Completed)
-                    })
-            })
-            .map(|(k, t)| (t.priority, k.clone()))
-            .collect();
-        ready_keys.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-
-        // 3. Dispatch ready tasks up to mission max_concurrency.
-        for (_, key) in ready_keys {
-            if in_flight.len() >= max_conc {
+        // 2. Pop ready tasks up to mission max_concurrency and persist the wave in ONE transaction.
+        type LaunchItem = (TaskNode, Vec<(String, String, String)>);
+        let mut to_launch: Vec<LaunchItem> = Vec::new();
+        while in_flight.len() + to_launch.len() < max_conc {
+            let Some((_, Reverse(key))) = ready_heap.pop() else {
                 break;
+            };
+            let Some(task) = tasks.get(&key) else {
+                continue;
+            };
+            if task.status != TaskStatus::Pending || in_flight.contains(&key) {
+                continue;
             }
-            let upstream_outputs: Vec<(String, String, String)> = tasks[&key]
+            let upstream_outputs: Vec<(String, String, String)> = task
                 .depends_on
                 .iter()
                 .filter_map(|dep_key| {
@@ -245,80 +314,170 @@ pub async fn execute_dag(
                 })
                 .collect();
 
-            let mut task_clone = tasks.get(&key).cloned().unwrap();
+            let mut task_clone = task.clone();
             task_clone.status = TaskStatus::Running;
             task_clone.started_at = Some(Utc::now());
-            ctx.store.upsert_task(&task_clone)?;
             tasks.insert(key.clone(), task_clone.clone());
-            in_flight.insert(key.clone());
-
-            let mission_clone = mission.clone();
-            let ctx_clone = ctx.clone();
-
-            join_set.spawn(async move {
-                run_single_task(mission_clone, task_clone, upstream_outputs, ctx_clone).await
-            });
+            to_launch.push((task_clone, upstream_outputs));
         }
 
-        // 4. Exit when nothing is in flight and nothing more can run.
+        if !to_launch.is_empty() {
+            let started_at = Utc::now();
+            let ids: Vec<&str> = to_launch.iter().map(|(t, _)| t.id.as_str()).collect();
+            ctx.store.update_tasks_running_batch(&ids, started_at)?;
+            for (mut task_clone, upstream_outputs) in to_launch {
+                task_clone.started_at = Some(started_at);
+                if let Some(entry) = tasks.get_mut(&task_clone.key) {
+                    entry.started_at = Some(started_at);
+                }
+                in_flight.insert(task_clone.key.clone());
+                let mission_clone = mission.clone();
+                let ctx_clone = ctx.clone();
+                join_set.spawn(async move {
+                    run_single_task(mission_clone, task_clone, upstream_outputs, ctx_clone).await
+                });
+            }
+        }
+
+        // 3. Exit when nothing is in flight and nothing more can run.
         if in_flight.is_empty() {
             break;
         }
 
-        // 5. Await the next completed task.
-        if let Some(joined) = join_set.join_next().await {
-            match joined {
-                Ok(outcome) => {
-                    let completed_key = outcome.task.key.clone();
-                    in_flight.remove(&completed_key);
-                    ctx.store.upsert_task(&outcome.task)?;
-                    tasks.insert(completed_key.clone(), outcome.task);
+        // 4. Await the next completed task and drain any siblings that already finished so
+        // the entire ready wave commits to SQLite in ONE single transaction.
+        if let Some(first_joined) = join_set.join_next().await {
+            let mut completed_batch: Vec<TaskOutcome> = Vec::new();
+            let mut panicked = None;
+            let mut next = Some(first_joined);
+            while let Some(joined) = next {
+                match joined {
+                    Ok(outcome) => completed_batch.push(outcome),
+                    Err(join_err) => panicked = Some(join_err),
+                }
+                next = join_set.try_join_next();
+            }
 
-                    // Handle dynamically spawned follow-up tasks (with cycle & cap safety).
-                    if ctx.allow_dynamic_spawning && !outcome.spawned.is_empty() {
-                        for mut spec in outcome.spawned {
-                            if dynamic_spawned_count >= ctx.max_dynamic_tasks {
-                                break;
+            record_finished(mission, &completed_batch, &ctx)?;
+            // Said only now, so that the work of the others is kept.
+            if let Some(join_err) = panicked {
+                return Err(LegatusError::Internal(format!("worker task panicked: {join_err}")));
+            }
+
+            let mut spawned_nodes = Vec::new();
+            let mut spawned_events = Vec::new();
+            for outcome in completed_batch {
+                let completed_key = outcome.task.key.clone();
+                let status = outcome.task.status;
+                in_flight.remove(&completed_key);
+                tasks.insert(completed_key.clone(), outcome.task);
+
+                if status == TaskStatus::Completed {
+                    if let Some(children) = dependents.get(&completed_key) {
+                        for child_key in children {
+                            if let Some(rem) = remaining_deps.get_mut(child_key) {
+                                *rem = rem.saturating_sub(1);
+                                if *rem == 0
+                                    && let Some(child) = tasks.get(child_key)
+                                    && child.status == TaskStatus::Pending
+                                {
+                                    ready_heap.push((child.priority, Reverse(child_key.clone())));
+                                }
                             }
-                            if tasks.contains_key(&spec.key) || spec.key.trim().is_empty() {
-                                continue;
-                            }
-                            // Ensure spawned task depends on its parent if no deps were declared.
-                            if spec.depends_on.is_empty() {
-                                spec.depends_on.push(completed_key.clone());
-                            }
-                            // Verify all declared dependencies exist.
-                            if !spec.depends_on.iter().all(|d| tasks.contains_key(d)) {
-                                continue;
-                            }
-                            let new_node = node(mission, spec);
-                            ctx.store.upsert_task(&new_node)?;
-                            ctx.events.emit(
-                                SwarmEvent::new(
-                                    &mission.id,
-                                    SwarmEventKind::TaskSpawned,
-                                    format!(
-                                        "Worker '{}' dynamically spawned follow-up task '{}' ({})",
-                                        completed_key, new_node.title, new_node.key
-                                    ),
-                                )
-                                .with_task(&new_node.id)
-                                .with_agent(&completed_key)
-                                .with_data(json!({
-                                    "parent": completed_key,
-                                    "child_key": new_node.key,
-                                    "route": new_node.route,
-                                })),
-                            );
-                            tasks.insert(new_node.key.clone(), new_node);
-                            dynamic_spawned_count += 1;
                         }
                     }
+                } else if matches!(
+                    status,
+                    TaskStatus::Failed | TaskStatus::Skipped | TaskStatus::Cancelled
+                ) {
+                    skip_queue.push_back(completed_key.clone());
                 }
-                Err(join_err) => {
-                    return Err(LegatusError::Internal(format!(
-                        "worker task panicked: {join_err}"
-                    )));
+
+                // Handle dynamically spawned follow-up tasks (with cycle & cap safety).
+                if ctx.allow_dynamic_spawning && !outcome.spawned.is_empty() {
+                    for mut spec in outcome.spawned {
+                        if dynamic_spawned_count >= ctx.max_dynamic_tasks {
+                            break;
+                        }
+                        if tasks.contains_key(&spec.key) || spec.key.trim().is_empty() {
+                            continue;
+                        }
+                        if spec.depends_on.is_empty() {
+                            spec.depends_on.push(completed_key.clone());
+                        }
+                        if !spec.depends_on.iter().all(|d| tasks.contains_key(d)) {
+                            continue;
+                        }
+                        let new_node = node(mission, spec);
+                        let mut rem = 0usize;
+                        let mut any_failed = false;
+                        for dep in &new_node.depends_on {
+                            dependents
+                                .entry(dep.clone())
+                                .or_default()
+                                .push(new_node.key.clone());
+                            if let Some(d) = tasks.get(dep) {
+                                if d.status == TaskStatus::Completed {
+                                    // already satisfied
+                                } else if matches!(
+                                    d.status,
+                                    TaskStatus::Failed
+                                        | TaskStatus::Skipped
+                                        | TaskStatus::Cancelled
+                                ) {
+                                    any_failed = true;
+                                    rem += 1;
+                                } else {
+                                    rem += 1;
+                                }
+                            }
+                        }
+                        remaining_deps.insert(new_node.key.clone(), rem);
+                        if rem == 0 {
+                            ready_heap.push((new_node.priority, Reverse(new_node.key.clone())));
+                        } else if any_failed {
+                            for dep in &new_node.depends_on {
+                                if tasks.get(dep).is_some_and(|d| {
+                                    matches!(
+                                        d.status,
+                                        TaskStatus::Failed
+                                            | TaskStatus::Skipped
+                                            | TaskStatus::Cancelled
+                                    )
+                                }) {
+                                    skip_queue.push_back(dep.clone());
+                                    break;
+                                }
+                            }
+                        }
+                        spawned_events.push(
+                            SwarmEvent::new(
+                                &mission.id,
+                                SwarmEventKind::TaskSpawned,
+                                format!(
+                                    "Worker '{}' dynamically spawned follow-up task '{}' ({})",
+                                    completed_key, new_node.title, new_node.key
+                                ),
+                            )
+                            .with_task(&new_node.id)
+                            .with_agent(&completed_key)
+                            .with_data(json!({
+                                "parent": completed_key,
+                                "child_key": new_node.key,
+                                "route": new_node.route,
+                            })),
+                        );
+                        tasks.insert(new_node.key.clone(), new_node.clone());
+                        spawned_nodes.push(new_node);
+                        dynamic_spawned_count += 1;
+                    }
+                }
+            }
+            if !spawned_nodes.is_empty() {
+                ctx.store
+                    .upsert_tasks_and_events(&spawned_nodes, &spawned_events)?;
+                for ev in spawned_events {
+                    ctx.events.emit_live_only(ev);
                 }
             }
         }
@@ -344,7 +503,7 @@ fn failed_review(ctx: &DagRunContext, mut task: TaskNode, status: TaskStatus, re
         .with_agent(&task.key)
         .with_data(json!({ "error": reason })),
     );
-    TaskOutcome { task, spawned: Vec::new() }
+    TaskOutcome { task, spawned: Vec::new(), pending_persist: None }
 }
 
 async fn run_single_task(
@@ -439,7 +598,6 @@ async fn run_single_task(
                     task.session_id = resp.session_id.clone();
                 }
                 task.usage.add_assign(&resp.usage);
-                let _ = ctx.store.add_mission_usage(&mission.id, &resp.usage);
 
                 let run_record = AgentRun {
                     id: Uuid::new_v4().to_string(),
@@ -458,10 +616,11 @@ async fn run_single_task(
                     error: None,
                     created_at: Utc::now(),
                 };
-                let _ = ctx.store.insert_agent_run(&run_record);
 
                 task.output = Some(resp.content.clone());
-                if mission.enable_critic {
+                let worker_persisted = if mission.enable_critic {
+                    let _ = ctx.store.add_mission_usage(&mission.id, &resp.usage);
+                    let _ = ctx.store.insert_agent_run(&run_record);
                     ctx.events.emit(
                         SwarmEvent::new(&mission.id, SwarmEventKind::AgentSaid, resp.content.clone())
                             .with_task(&task.id)
@@ -470,6 +629,11 @@ async fn run_single_task(
                     );
                     task.status = TaskStatus::Verifying;
                     let _ = ctx.store.upsert_task(&task);
+                    true
+                } else {
+                    false
+                };
+                if mission.enable_critic {
 
                     let critic_route = mission
                         .critic_route
@@ -627,7 +791,8 @@ async fn run_single_task(
                 }
 
                 // Only accepted work can publish notes, send messages or spawn more work.
-                ctx.blackboard.extract_and_apply_directives(&mission.id, &task.key, &resp.content);
+                let (bb_directives, peer_messages) =
+                    Blackboard::parse_directives(&mission.id, &task.key, &resp.content);
                 let spawned = if ctx.allow_dynamic_spawning {
                     prompts::extract_spawned_tasks(&resp.content)
                 } else {
@@ -636,28 +801,42 @@ async fn run_single_task(
 
                 task.status = TaskStatus::Completed;
                 task.completed_at = Some(Utc::now());
-                // Stored first, so whoever hears about it can read the result.
-                let _ = ctx.store.upsert_task(&task);
-                ctx.events.emit(
-                    SwarmEvent::new(
-                        &mission.id,
-                        SwarmEventKind::TaskCompleted,
-                        format!(
-                            "Task '{}' completed via {} ({}) in {}ms",
-                            task.key, resp.provider, resp.model, resp.duration_ms
-                        ),
-                    )
-                    .with_task(&task.id)
-                    .with_agent(&task.key)
-                    .with_data(json!({
-                        "provider": resp.provider,
-                        "model": resp.model,
-                        "duration_ms": resp.duration_ms,
-                        "revisions": task.revisions,
-                        "usage": task.usage,
-                    })),
-                );
-                return TaskOutcome { task, spawned };
+                let completed_ev = SwarmEvent::new(
+                    &mission.id,
+                    SwarmEventKind::TaskCompleted,
+                    format!(
+                        "Task '{}' completed via {} ({}) in {}ms",
+                        task.key, resp.provider, resp.model, resp.duration_ms
+                    ),
+                )
+                .with_task(&task.id)
+                .with_agent(&task.key)
+                .with_data(json!({
+                    "provider": resp.provider,
+                    "model": resp.model,
+                    "duration_ms": resp.duration_ms,
+                    "revisions": task.revisions,
+                    "usage": task.usage,
+                }));
+
+                // Return persistence payload so `execute_dag` commits concurrently completed
+                // tasks together in ONE SQLite transaction.
+                let mut msg_events: Vec<SwarmEvent> = peer_messages
+                    .iter()
+                    .map(|m| Blackboard::build_message_event(&mission.id, m))
+                    .collect();
+                msg_events.push(completed_ev);
+                return TaskOutcome {
+                    task,
+                    spawned,
+                    pending_persist: Some(PendingPersist {
+                        run: (!worker_persisted).then_some(run_record),
+                        usage: (!worker_persisted).then_some(resp.usage),
+                        bb_directives,
+                        messages: peer_messages,
+                        events: msg_events,
+                    }),
+                };
             }
             Err(err) => {
                 let err_msg = err.to_string();
@@ -669,9 +848,8 @@ async fn run_single_task(
                 };
                 task.error = Some(err_msg.clone());
                 task.completed_at = Some(Utc::now());
-                let _ = ctx.store.upsert_task(&task);
 
-                let _ = ctx.store.insert_agent_run(&AgentRun {
+                let failed_run = AgentRun {
                     id: Uuid::new_v4().to_string(),
                     mission_id: mission.id.clone(),
                     task_id: Some(task.id.clone()),
@@ -687,21 +865,26 @@ async fn run_single_task(
                     output_preview: None,
                     error: Some(err_msg.clone()),
                     created_at: Utc::now(),
-                });
+                };
+                let failed_ev = SwarmEvent::new(
+                    &mission.id,
+                    SwarmEventKind::TaskFailed,
+                    format!("Task '{}' failed: {err_msg}", task.key),
+                )
+                .with_task(&task.id)
+                .with_agent(&task.key)
+                .with_data(json!({ "error": err_msg }));
 
-                ctx.events.emit(
-                    SwarmEvent::new(
-                        &mission.id,
-                        SwarmEventKind::TaskFailed,
-                        format!("Task '{}' failed: {err_msg}", task.key),
-                    )
-                    .with_task(&task.id)
-                    .with_agent(&task.key)
-                    .with_data(json!({ "error": err_msg })),
-                );
                 return TaskOutcome {
                     task,
                     spawned: Vec::new(),
+                    pending_persist: Some(PendingPersist {
+                        run: Some(failed_run),
+                        usage: None,
+                        bb_directives: Vec::new(),
+                        messages: Vec::new(),
+                        events: vec![failed_ev],
+                    }),
                 };
             }
         }
@@ -742,32 +925,42 @@ pub fn make_stream_sink(
                 events.emit(event(SwarmEventKind::AgentSaid, text));
             }
         }
-        events.emit(match signal {
-            StreamSignal::BrokenOff => return,
-            StreamSignal::SessionStarted { id, provider } => event(
-                SwarmEventKind::AgentLog,
-                format!("Session {id} started"),
-            )
-            .with_data(json!({ "session_id": id, "provider": provider })),
-            StreamSignal::Model(model) => event(
-                SwarmEventKind::AgentAssigned,
-                format!("Answering with {model}"),
-            )
-            .with_data(json!({ "model": model })),
-            StreamSignal::TextDelta(text) => event(SwarmEventKind::AgentChunk, text),
-            StreamSignal::Thinking(text) => event(SwarmEventKind::AgentThinking, text),
-            StreamSignal::ToolStarted { id, name, summary } => event(
-                SwarmEventKind::AgentToolUse,
-                format!("{} {summary}", ToolKind::of(&name).verb(false)),
-            )
-            .with_data(json!({ "call_id": id, "tool": name, "summary": summary })),
-            StreamSignal::ToolFinished { id, summary, ok, output } => event(
-                SwarmEventKind::AgentToolResult,
-                if ok { "Done".to_string() } else { "Failed".to_string() },
-            )
-            .with_data(json!({ "call_id": id, "summary": summary, "ok": ok, "output": output })),
-            StreamSignal::Log(text) => event(SwarmEventKind::AgentLog, text),
-        });
+        match signal {
+            StreamSignal::BrokenOff => {}
+            StreamSignal::TextDelta(text) => {
+                if events.has_subscribers() {
+                    events.emit(event(SwarmEventKind::AgentChunk, text));
+                }
+            }
+            StreamSignal::Thinking(text) => {
+                if events.has_subscribers() {
+                    events.emit(event(SwarmEventKind::AgentThinking, text));
+                }
+            }
+            StreamSignal::SessionStarted { id, provider } => events.emit(
+                event(SwarmEventKind::AgentLog, format!("Session {id} started"))
+                    .with_data(json!({ "session_id": id, "provider": provider })),
+            ),
+            StreamSignal::Model(model) => events.emit(
+                event(SwarmEventKind::AgentAssigned, format!("Answering with {model}"))
+                    .with_data(json!({ "model": model })),
+            ),
+            StreamSignal::ToolStarted { id, name, summary } => events.emit(
+                event(
+                    SwarmEventKind::AgentToolUse,
+                    format!("{} {summary}", ToolKind::of(&name).verb(false)),
+                )
+                .with_data(json!({ "call_id": id, "tool": name, "summary": summary })),
+            ),
+            StreamSignal::ToolFinished { id, summary, ok, output } => events.emit(
+                event(
+                    SwarmEventKind::AgentToolResult,
+                    if ok { "Done".to_string() } else { "Failed".to_string() },
+                )
+                .with_data(json!({ "call_id": id, "summary": summary, "ok": ok, "output": output })),
+            ),
+            StreamSignal::Log(text) => events.emit(event(SwarmEventKind::AgentLog, text)),
+        }
     })
 }
 

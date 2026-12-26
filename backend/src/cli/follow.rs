@@ -6,15 +6,16 @@ use crate::army::Army;
 use crate::board::BoardEngine;
 use crate::models::{CreateMissionRequest, MissionStatus, SwarmEventKind};
 use crate::orchestrator::OrchestratorEngine;
-use crate::tui::feed::{Feed, Msg};
+use crate::store::Store;
+use crate::tui::feed::{self, Feed, Msg};
 use crate::tui::model::{Campaign, Entry, Phase};
 use crate::tui::{amount, duration, fit, log_entry, motion, theme};
 use anyhow::Result;
 use ratatui::text::{Line, Span};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::process::ExitCode;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 /// Send out an order, and follow it to its end.
@@ -54,21 +55,82 @@ pub async fn board(
     before: Option<&str>,
     wake: impl FnOnce(&BoardEngine) -> crate::error::Result<String>,
 ) -> Result<ExitCode> {
+    // JSON callers only need the final settled board snapshot; wait directly on the
+    // BoardEngine's idle Notify with zero Feed/Follower overhead or polling sleeps.
+    if json {
+        let id = wake(&engine.boards)?;
+        engine.boards.wait_idle(&id).await;
+        let _ = print::json(&engine.store.get_board_detail(&id)?)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
     let (tx, rx) = channel();
     let feed = Feed::start(engine.clone(), army, tx, tokio::runtime::Handle::current());
-    let told = before.map(|id| feed.read(id, true)).transpose()?.map_or(0, |c| c.log.len());
+    let told = before
+        .map(|id| feed.read(id, true))
+        .transpose()?
+        .map_or(0, |c| c.log.len());
     let id = wake(&engine.boards)?;
     let current = feed.read(&id, true)?;
-    let replied = current.log.iter().skip(told).any(|l| !matches!(l.entry, Entry::Order(_)));
+    let replied = current
+        .log
+        .iter()
+        .skip(told)
+        .any(|l| !matches!(l.entry, Entry::Order(_)));
     if !engine.boards.is_board_idle(&id) || replied {
-        let mut follower = Follower::new(feed, rx, id.clone(), true, json);
+        let mut follower = Follower::new(feed, rx, id.clone(), true, false);
         follower.printed = told;
         tokio::task::spawn_blocking(move || follower.run()).await??;
-    } else if !json {
+    } else {
         eprintln!("Nobody woke up. Name an agent with @, or everyone with @all.");
     }
-    if json {
-        let _ = print::json(&engine.store.get_board_detail(&id)?)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Print a campaign that is over, or how far it has come (synchronous fast path).
+pub fn report_sync(
+    store: &Store,
+    army: Arc<Army>,
+    id: &str,
+    is_board: bool,
+    full: bool,
+) -> Result<ExitCode> {
+    let pen = Pen::stdout();
+    let cols = print::columns();
+    let (title, busy, result) = if full || is_board {
+        let campaign = feed::read_campaign_for_report(store, army.clone(), id, is_board)?;
+        if full {
+            let mut out = BufWriter::with_capacity(64 * 1024, std::io::stdout().lock());
+            for entry in 0..campaign.log.len() {
+                write_block(&campaign, &army, entry, pen, cols, &mut out)?;
+            }
+            out.flush()?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        let busy = campaign.is_busy();
+        let reply = campaign.log.into_iter().rev().find_map(|l| match l.entry {
+            Entry::Dispatch { text, ok: true, .. } => Some(text),
+            _ => None,
+        });
+        (campaign.title, busy, reply)
+    } else {
+        // A failed, recalled or unfinished follow-up has no report of its own.
+        // Searching the entire log would return an earlier order's answer.
+        let latest_id = store.latest_campaign_mission_id(id)?;
+        let latest = store.get_mission(&latest_id)?;
+        let report = latest
+            .final_output
+            .filter(|_| latest.status == MissionStatus::Completed)
+            .map(|text| crate::tui::without_directives(&text));
+        (latest.title, !latest.status.is_terminal(), report)
+    };
+    match result {
+        Some(text) => write_result(&text, pen, cols)?,
+        None if busy => println!("{title} is still running."),
+        None => println!(
+            "{title} has no report. `legatus report {} --full` shows what happened.",
+            print::short_id(id)
+        ),
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -81,58 +143,34 @@ pub async fn report(
     is_board: bool,
     full: bool,
 ) -> Result<ExitCode> {
-    let pen = Pen::stdout();
-    let (title, busy, result) = if full || is_board {
-        let (tx, _rx) = channel();
-        let feed = Feed::start(engine.clone(), army.clone(), tx, tokio::runtime::Handle::current());
-        let campaign = feed.read(id, is_board)?;
-        if full {
-            for entry in 0..campaign.log.len() {
-                write_block(&campaign, &army, entry, pen, &mut std::io::stdout())?;
-            }
-            return Ok(ExitCode::SUCCESS);
-        }
-        let busy = campaign.is_busy();
-        let reply = campaign.log.into_iter().rev().find_map(|l| match l.entry {
-            Entry::Dispatch { text, ok: true, .. } => Some(text),
-            _ => None,
-        });
-        (campaign.title, busy, reply)
-    } else {
-        // A failed, recalled or unfinished follow-up has no report of its own.
-        // Searching the entire log would return an earlier order's answer.
-        let latest_id = engine.store.latest_campaign_mission_id(id)?;
-        let latest = engine.store.get_mission(&latest_id)?;
-        let report = latest.final_output
-            .filter(|_| latest.status == MissionStatus::Completed)
-            .map(|text| crate::tui::without_directives(&text));
-        (latest.title, !latest.status.is_terminal(), report)
-    };
-    match result {
-        Some(text) => write_result(&text, pen)?,
-        None if busy => println!("{title} is still running."),
-        None => println!("{title} has no report. `legatus report {} --full` shows what happened.", print::short_id(id)),
-    }
-    Ok(ExitCode::SUCCESS)
+    report_sync(&engine.store, army, id, is_board, full)
 }
 
 /// Markdown stays Markdown for a file. In a terminal it is laid out.
-fn write_result(text: &str, pen: Pen) -> std::io::Result<()> {
-    let mut out = std::io::stdout().lock();
+fn write_result(text: &str, pen: Pen, cols: usize) -> std::io::Result<()> {
+    let mut out = BufWriter::with_capacity(64 * 1024, std::io::stdout().lock());
     if !pen.is_terminal() {
-        return writeln!(out, "{}", text.trim_end());
+        writeln!(out, "{}", text.trim_end())?;
+        return out.flush();
     }
-    for line in crate::tui::markdown(text, print::columns(), theme::fg(theme::TEXT)) {
-        writeln!(out, "{}", pen.write(&line))?;
-    }
-    Ok(())
-}
-
-fn write_block(campaign: &Campaign, army: &Army, entry: usize, pen: Pen, out: &mut impl Write) -> std::io::Result<()> {
-    for line in log_entry(campaign, army, entry, print::columns()) {
+    for line in crate::tui::markdown(text, cols, theme::fg(theme::TEXT)) {
         writeln!(out, "{}", pen.write(&line))?;
     }
     out.flush()
+}
+
+fn write_block(
+    campaign: &Campaign,
+    army: &Army,
+    entry: usize,
+    pen: Pen,
+    cols: usize,
+    out: &mut impl Write,
+) -> std::io::Result<()> {
+    for line in log_entry(campaign, army, entry, cols) {
+        writeln!(out, "{}", pen.write(&line))?;
+    }
+    Ok(())
 }
 
 struct Follower {
@@ -142,13 +180,27 @@ struct Follower {
     is_board: bool,
     quiet: bool,
     pen: Pen,
+    out_pen: Pen,
     started: Instant,
+    last_status: Instant,
     printed: usize,
 }
 
 impl Follower {
     fn new(feed: Feed, rx: Receiver<Msg>, id: String, is_board: bool, quiet: bool) -> Self {
-        Self { feed, rx, id, is_board, quiet, pen: Pen::stderr(), started: Instant::now(), printed: 0 }
+        let now = Instant::now();
+        Self {
+            feed,
+            rx,
+            id,
+            is_board,
+            quiet,
+            pen: Pen::stderr(),
+            out_pen: Pen::stdout(),
+            started: now,
+            last_status: now - Duration::from_secs(1),
+            printed: 0,
+        }
     }
 
     fn run(mut self) -> Result<Phase> {
@@ -156,19 +208,44 @@ impl Follower {
         self.print(&campaign)?;
         while !self.is_over(&campaign) {
             // The line at the end keeps moving, so nobody wonders whether it hangs.
-            let wait = if self.pen.is_terminal() && !self.quiet { 90 } else { 1_000 };
+            let wait = if self.pen.is_terminal() && !self.quiet {
+                90
+            } else if self.is_board {
+                50
+            } else {
+                250
+            };
             match self.rx.recv_timeout(Duration::from_millis(wait)) {
-                Ok(Msg::Event(event)) => {
-                    let (event, extra) = *event;
-                    if campaign.covers(&event) && !campaign.knows(&event) {
-                        campaign.apply(&event, &extra);
+                Ok(first) => {
+                    let mut should_print = false;
+                    let mut handle_msg = |msg: Msg, campaign: &mut Campaign| -> Result<()> {
+                        match msg {
+                            Msg::Event(event) => {
+                                let (event, extra) = *event;
+                                if campaign.covers(&event) && !campaign.knows(&event) {
+                                    campaign.apply(&event, &extra);
+                                }
+                                if event.kind != SwarmEventKind::AgentChunk {
+                                    should_print = true;
+                                }
+                            }
+                            Msg::Missed => {
+                                *campaign = self.feed.read(&self.id, self.is_board)?;
+                                should_print = true;
+                            }
+                            _ => {}
+                        }
+                        Ok(())
+                    };
+                    handle_msg(first, &mut campaign)?;
+                    // Drain any already-queued events before formatting/flushing output.
+                    while let Ok(more) = self.rx.try_recv() {
+                        handle_msg(more, &mut campaign)?;
                     }
-                    if event.kind != SwarmEventKind::AgentChunk {
+                    if should_print {
                         self.print(&campaign)?;
                     }
                 }
-                Ok(Msg::Missed) => campaign = self.feed.read(&self.id, self.is_board)?,
-                Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
@@ -193,34 +270,66 @@ impl Follower {
             return Ok(());
         }
         print::clear_status();
+        let out_pen = self.out_pen;
+        // Asked each time, because the window can change its size.
+        let cols = print::columns();
+        let mut stderr = BufWriter::new(std::io::stderr().lock());
+        let mut wrote_stderr = false;
         for entry in self.printed..campaign.log.len() {
             let result = match &campaign.log[entry].entry {
                 Entry::Report { text, .. } => Some(text),
                 Entry::Dispatch { text, .. } if self.is_board => Some(text),
                 _ => None,
             };
-            let out = Pen::stdout();
             match result {
                 // Both outputs go to the same place, so it reads as one.
-                Some(_) if out.is_terminal() => {
-                    write_block(campaign, &self.feed.army, entry, out, &mut std::io::stdout())?;
+                Some(_) if out_pen.is_terminal() => {
+                    if wrote_stderr {
+                        stderr.flush()?;
+                        wrote_stderr = false;
+                    }
+                    let mut stdout = BufWriter::new(std::io::stdout().lock());
+                    write_block(campaign, &self.feed.army, entry, out_pen, cols, &mut stdout)?;
+                    stdout.flush()?;
                 }
-                Some(text) => write_result(text, out)?,
-                None => write_block(campaign, &self.feed.army, entry, self.pen, &mut std::io::stderr())?,
+                Some(text) => {
+                    if wrote_stderr {
+                        stderr.flush()?;
+                        wrote_stderr = false;
+                    }
+                    write_result(text, out_pen, cols)?;
+                }
+                None => {
+                    write_block(campaign, &self.feed.army, entry, self.pen, cols, &mut stderr)?;
+                    wrote_stderr = true;
+                }
             }
+        }
+        if wrote_stderr {
+            stderr.flush()?;
         }
         self.printed = campaign.log.len();
         Ok(())
     }
 
-    /// One line that is written over again and again.
-    fn status(&self, campaign: &Campaign) {
+    /// One line that is written over again and again, throttled so token bursts do not
+    /// trigger redundant terminal ioctls or flushes.
+    fn status(&mut self, campaign: &Campaign) {
         if self.quiet || !self.pen.is_terminal() {
             return;
         }
+        let now = Instant::now();
+        if now.saturating_duration_since(self.last_status) < Duration::from_millis(80) {
+            return;
+        }
+        self.last_status = now;
         let clock = self.started.elapsed();
-        let names: Vec<&str> =
-            campaign.agents.iter().filter(|a| a.state.is_busy() && !a.commands).map(|a| a.name.as_str()).collect();
+        let names: Vec<&str> = campaign
+            .agents
+            .iter()
+            .filter(|a| a.state.is_busy() && !a.commands)
+            .map(|a| a.name.as_str())
+            .collect();
         let doing = match campaign.phase {
             Phase::Planning => "planning".to_string(),
             Phase::Reporting => "writing the report".to_string(),
@@ -229,7 +338,10 @@ impl Follower {
         };
         let time = duration(clock.as_secs());
         let line = Line::from(vec![
-            Span::styled(format!("{} ", motion::tent(clock.as_secs_f32(), 0)), theme::fg(theme::RED)),
+            Span::styled(
+                format!("{} ", motion::tent(clock.as_secs_f32(), 0)),
+                theme::fg(theme::RED),
+            ),
             Span::raw(fit(&doing, print::columns().saturating_sub(12))),
             Span::styled(format!("  {time}"), theme::fg(theme::DIM)),
         ]);

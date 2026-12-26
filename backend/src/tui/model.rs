@@ -24,6 +24,31 @@ pub enum Extra {
     Board(Box<SwarmBoard>),
 }
 
+/// Borrowed view of [`Extra`] so historical replay avoids deep-cloning tasks and missions.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum ExtraRef<'a> {
+    #[default]
+    None,
+    Mission(&'a Mission),
+    Task(&'a TaskNode),
+    Message(&'a BoardMessage),
+    Member(&'a BoardAgent),
+    Board(&'a SwarmBoard),
+}
+
+impl Extra {
+    pub fn as_ref(&self) -> ExtraRef<'_> {
+        match self {
+            Self::None => ExtraRef::None,
+            Self::Mission(m) => ExtraRef::Mission(m),
+            Self::Task(t) => ExtraRef::Task(t),
+            Self::Message(m) => ExtraRef::Message(m),
+            Self::Member(m) => ExtraRef::Member(m),
+            Self::Board(b) => ExtraRef::Board(b),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum State {
     /// Its turn has not come.
@@ -97,6 +122,8 @@ pub struct Agent {
     /// What it is writing at this moment.
     pub live: String,
     pub flow: Flow,
+    live_chars: usize,
+    shown_cache: (usize, usize),
     pub thinking: bool,
     /// Goes up whenever `steps` change.
     pub rev: u64,
@@ -108,19 +135,96 @@ impl Agent {
         Some((end - self.started?).num_seconds().max(0) as u64)
     }
 
+    pub fn push_live(&mut self, chunk: &str) {
+        self.live.push_str(chunk);
+        self.live_chars += if chunk.is_ascii() {
+            chunk.len()
+        } else {
+            chunk.chars().count()
+        };
+    }
+
+    pub fn clear_live(&mut self) {
+        self.live.clear();
+        self.live_chars = 0;
+        self.shown_cache = (0, 0);
+        self.flow.restart();
+    }
+
+    pub fn restore_live(&mut self, live: String, flow: Flow) {
+        self.live_chars = if live.is_ascii() {
+            live.len()
+        } else {
+            live.chars().count()
+        };
+        self.live = live;
+        self.flow = flow;
+        self.shown_cache = (0, 0);
+    }
+
     /// As much of what it is writing as has flowed onto the screen.
     pub fn writing(&self) -> &str {
-        let end = self.live.char_indices().nth(self.flow.shown()).map_or(self.live.len(), |(i, _)| i);
+        let shown = self.flow.shown();
+        if shown == 0 {
+            return "";
+        }
+        if self.live.is_ascii() {
+            return &self.live[..shown.min(self.live.len())];
+        }
+        if shown >= self.live_chars && self.live_chars > 0 {
+            return &self.live;
+        }
+        let (cached_chars, cached_bytes) = self.shown_cache;
+        if cached_chars == shown && cached_bytes <= self.live.len() && self.live.is_char_boundary(cached_bytes) {
+            return &self.live[..cached_bytes];
+        }
+        let end = self
+            .live
+            .char_indices()
+            .nth(shown)
+            .map_or(self.live.len(), |(i, _)| i);
         &self.live[..end]
     }
 
     /// Let more of it flow. With `all` it appears at once.
     pub fn flow_on(&mut self, all: bool) {
-        let total = self.live.chars().count();
+        let total = if self.live_chars == 0 && !self.live.is_empty() {
+            self.live_chars = if self.live.is_ascii() {
+                self.live.len()
+            } else {
+                self.live.chars().count()
+            };
+            self.live_chars
+        } else {
+            self.live_chars
+        };
         if all {
             self.flow.skip_to(total);
+            self.shown_cache = (total, self.live.len());
         } else {
-            self.flow.advance(total);
+            let target = self.flow.advance(total);
+            if self.live.is_ascii() {
+                self.shown_cache = (target, target.min(self.live.len()));
+            } else if target >= total {
+                self.shown_cache = (total, self.live.len());
+            } else {
+                let (prev_chars, prev_bytes) = self.shown_cache;
+                if target >= prev_chars && prev_bytes <= self.live.len() && self.live.is_char_boundary(prev_bytes) {
+                    let delta = target - prev_chars;
+                    let end = self.live[prev_bytes..]
+                        .char_indices()
+                        .nth(delta)
+                        .map_or(self.live.len(), |(i, _)| prev_bytes + i);
+                    self.shown_cache = (target, end);
+                } else {
+                    let end = self
+                        .live
+                        .char_indices()
+                        .nth(target)
+                        .map_or(self.live.len(), |(i, _)| i);
+                    self.shown_cache = (target, end);
+                }
+            }
         }
     }
 
@@ -132,6 +236,8 @@ impl Agent {
     /// Keep what it was writing as something it said.
     fn settle(&mut self) {
         let text = std::mem::take(&mut self.live);
+        self.live_chars = 0;
+        self.shown_cache = (0, 0);
         self.flow.restart();
         self.say(&text);
     }
@@ -143,8 +249,12 @@ impl Agent {
         if text.is_empty() || (self.commands && looks_like_json(&text)) {
             return;
         }
-        let before = self.steps.iter().rev().take_while(|s| !matches!(s, Step::Tool(_) | Step::Brief(_)));
-        if before.into_iter().all(|s| *s != Step::Said(text.clone())) {
+        let mut before = self
+            .steps
+            .iter()
+            .rev()
+            .take_while(|s| !matches!(s, Step::Tool(_) | Step::Brief(_)));
+        if before.all(|s| !matches!(s, Step::Said(existing) if existing == &text)) {
             self.step(Step::Said(text));
         }
     }
@@ -154,8 +264,7 @@ impl Agent {
         self.started = Some(at);
         self.ended = None;
         self.thinking = false;
-        self.live.clear();
-        self.flow.restart();
+        self.clear_live();
     }
 
     fn end(&mut self, state: State, at: DateTime<Utc>) {
@@ -251,6 +360,7 @@ pub struct Campaign {
     pub started: Option<DateTime<Utc>>,
     pub ended: Option<DateTime<Utc>>,
     army: Arc<Army>,
+    agent_by_id: HashMap<String, usize>,
     spent: HashMap<String, UsageStats>,
     last_message: u64,
     /// The newest events this was read from. They may be announced once more.
@@ -263,18 +373,21 @@ impl Campaign {
         for (mission, tasks, events) in missions {
             // Whatever the events say, the mission itself is known.
             campaign.open_mission(mission, mission.created_at);
+            let task_by_id: HashMap<&str, &TaskNode> =
+                tasks.iter().map(|t| (t.id.as_str(), t)).collect();
             for event in events {
                 let extra = match event.kind {
                     SwarmEventKind::MissionCreated => continue,
                     SwarmEventKind::MissionCompleted
                     | SwarmEventKind::MissionFailed
-                    | SwarmEventKind::MissionCancelled => Extra::Mission(Box::new(mission.clone())),
-                    _ => tasks
-                        .iter()
-                        .find(|t| Some(&t.id) == event.task_id.as_ref())
-                        .map_or(Extra::None, |t| Extra::Task(Box::new(t.clone()))),
+                    | SwarmEventKind::MissionCancelled => ExtraRef::Mission(mission),
+                    _ => event
+                        .task_id
+                        .as_deref()
+                        .and_then(|tid| task_by_id.get(tid).copied())
+                        .map_or(ExtraRef::None, ExtraRef::Task),
                 };
-                campaign.apply(event, &extra);
+                campaign.apply_ref(event, extra);
             }
             campaign.remember(events);
             // Legatus may have been closed in the middle of it.
@@ -306,7 +419,7 @@ impl Campaign {
             while let Some(message) = messages.next_if(|m| m.created_at <= event.timestamp) {
                 campaign.message(message);
             }
-            campaign.apply(event, &Extra::None);
+            campaign.apply_ref(event, ExtraRef::None);
         }
         for message in messages {
             campaign.message(message);
@@ -370,17 +483,21 @@ impl Campaign {
     }
 
     pub fn apply(&mut self, event: &SwarmEvent, extra: &Extra) {
+        self.apply_ref(event, extra.as_ref());
+    }
+
+    pub fn apply_ref(&mut self, event: &SwarmEvent, extra: ExtraRef<'_>) {
         use SwarmEventKind as Kind;
         let at = event.timestamp;
         let text = |key: &str| event.data[key].as_str().unwrap_or_default().to_string();
 
         match (event.kind, extra) {
-            (Kind::MissionCreated, Extra::Mission(mission)) => return self.open_mission(mission, at),
-            (Kind::MissionCompleted | Kind::MissionFailed | Kind::MissionCancelled, Extra::Mission(mission)) => {
+            (Kind::MissionCreated, ExtraRef::Mission(mission)) => return self.open_mission(mission, at),
+            (Kind::MissionCompleted | Kind::MissionFailed | Kind::MissionCancelled, ExtraRef::Mission(mission)) => {
                 return self.close_mission(mission, at);
             }
-            (Kind::BoardMessagePosted, Extra::Message(message)) => return self.message(message),
-            (Kind::BoardAgentEnlisted, Extra::Member(member)) => {
+            (Kind::BoardMessagePosted, ExtraRef::Message(message)) => return self.message(message),
+            (Kind::BoardAgentEnlisted, ExtraRef::Member(member)) => {
                 let new = self.position(&member.id).is_none();
                 self.member(member);
                 if new && !self.log.is_empty() {
@@ -402,13 +519,13 @@ impl Campaign {
                         _ => {}
                     }
                 }
-                if let Extra::Member(member) = extra {
+                if let ExtraRef::Member(member) = extra {
                     self.member(member);
                 }
                 return self.settle_board();
             }
-            (Kind::BoardStatusChanged, Extra::Board(board)) => return self.board_status(board.status),
-            (Kind::TaskQueued | Kind::TaskSpawned, Extra::Task(task)) => {
+            (Kind::BoardStatusChanged, ExtraRef::Board(board)) => return self.board_status(board.status),
+            (Kind::TaskQueued | Kind::TaskSpawned, ExtraRef::Task(task)) => {
                 self.task(task);
                 return;
             }
@@ -454,12 +571,11 @@ impl Campaign {
             Kind::AgentThinking => self.agents[i].thinking = true,
             Kind::AgentChunk if !reviewing => {
                 self.agents[i].thinking = false;
-                self.agents[i].live.push_str(&event.message);
+                self.agents[i].push_live(&event.message);
             }
             Kind::AgentSaid if !reviewing => {
                 let agent = &mut self.agents[i];
-                agent.live.clear();
-                agent.flow.restart();
+                agent.clear_live();
                 agent.say(&event.message);
                 if event.data["for_review"] == true {
                     agent.state = State::Review;
@@ -478,7 +594,7 @@ impl Campaign {
                 }));
             }
             Kind::AgentToolResult => {
-                let id = text("call_id");
+                let id = event.data["call_id"].as_str().unwrap_or_default();
                 let agent = &mut self.agents[i];
                 let tool = agent.steps.iter_mut().rev().find_map(|s| match s {
                     Step::Tool(tool) if tool.id == id => Some(tool),
@@ -525,21 +641,28 @@ impl Campaign {
     }
 
     fn position(&self, id: &str) -> Option<usize> {
-        self.agents.iter().rposition(|a| a.id == id)
+        self.agent_by_id.get(id).copied()
+    }
+
+    fn push_agent(&mut self, agent: Agent) -> usize {
+        let idx = self.agents.len();
+        self.agent_by_id.insert(agent.id.clone(), idx);
+        self.agents.push(agent);
+        idx
     }
 
     /// The agent an event is about.
-    fn actor(&mut self, event: &SwarmEvent, extra: &Extra) -> Option<usize> {
+    fn actor(&mut self, event: &SwarmEvent, extra: ExtraRef<'_>) -> Option<usize> {
         if let Some(id) = &event.task_id {
             if let Some(i) = self.position(id) {
                 return Some(i);
             }
-            if let Extra::Task(task) = extra {
+            if let ExtraRef::Task(task) = extra {
                 return Some(self.task(task));
             }
         }
         if event.agent.as_deref().is_some_and(|a| a.starts_with("commander")) {
-            return self.agents.iter().rposition(|a| a.commands && a.id == event.mission_id);
+            return self.position(&event.mission_id).filter(|&i| self.agents[i].commands);
         }
         None
     }
@@ -564,7 +687,7 @@ impl Campaign {
         self.ended = None;
         self.spent.insert(mission.id.clone(), mission.usage.clone());
         self.log.push(Logged { entry: Entry::Order(mission.objective.clone()), seconds: None });
-        self.agents.push(Agent {
+        self.push_agent(Agent {
             id: mission.id.clone(),
             key: "legatus".into(),
             name: "Legatus".into(),
@@ -592,12 +715,12 @@ impl Campaign {
         let order = self.orders.saturating_sub(1);
         for agent in self.agents.iter_mut().filter(|a| a.order == order) {
             if agent.state.is_busy() || agent.state == State::Waiting {
-                agent.live.clear();
+                agent.clear_live();
                 agent.end(if agent.commands { state } else { State::Stopped }, at);
             }
         }
         let seconds = self.started.map(|s| (at - s).num_seconds().max(0) as u64);
-        let commander = self.agents.iter().rposition(|a| a.id == mission.id).unwrap_or(0);
+        let commander = self.position(&mission.id).unwrap_or(0);
         let entry = match (&mission.final_output, phase) {
             (Some(text), Phase::Done) => {
                 self.agents[commander].say(text);
@@ -619,7 +742,7 @@ impl Campaign {
     fn task(&mut self, task: &TaskNode) -> usize {
         let i = self.position(&task.id).unwrap_or_else(|| {
             let (name, round) = display_name(&task.key);
-            self.agents.push(Agent {
+            self.push_agent(Agent {
                 id: task.id.clone(),
                 key: task.key.clone(),
                 name,
@@ -629,18 +752,19 @@ impl Campaign {
                 folder: task.working_dir.clone().or_else(|| self.folder.clone()),
                 steps: vec![Step::Brief(task.description.clone())],
                 ..Default::default()
-            });
-            self.agents.len() - 1
+            })
         });
         self.agents[i].usage = task.usage.clone();
         i
     }
 
-    fn task_done(&mut self, i: usize, extra: &Extra, at: DateTime<Utc>) {
+    fn task_done(&mut self, i: usize, extra: ExtraRef<'_>, at: DateTime<Utc>) {
         let agent = &mut self.agents[i];
         let mut said = std::mem::take(&mut agent.live);
+        agent.live_chars = 0;
+        agent.shown_cache = (0, 0);
         agent.flow.restart();
-        if let Extra::Task(task) = extra {
+        if let ExtraRef::Task(task) = extra {
             said = task.output.clone().unwrap_or(said);
             agent.usage = task.usage.clone();
             agent.provider = task.assigned_provider.clone().or(agent.provider.take());
@@ -656,9 +780,9 @@ impl Campaign {
         self.log.push(Logged { entry: Entry::Dispatch { agent: i, text, ok: true }, seconds });
     }
 
-    fn task_failed(&mut self, i: usize, event: &SwarmEvent, extra: &Extra, at: DateTime<Utc>) {
+    fn task_failed(&mut self, i: usize, event: &SwarmEvent, extra: ExtraRef<'_>, at: DateTime<Utc>) {
         let status = match extra {
-            Extra::Task(task) => task.status,
+            ExtraRef::Task(task) => task.status,
             _ => TaskStatus::Failed,
         };
         let agent = &mut self.agents[i];
@@ -703,8 +827,7 @@ impl Campaign {
         let mut seconds = None;
         if let Some(i) = commander {
             let agent = &mut self.agents[i];
-            agent.live.clear();
-            agent.flow.restart();
+            agent.clear_live();
             agent.say(&strategy);
             agent.end(State::Done, event.timestamp);
             seconds = agent.seconds(event.timestamp);
@@ -715,7 +838,7 @@ impl Campaign {
     /// Add a member of the board, or bring it up to date.
     fn member(&mut self, member: &BoardAgent) {
         let i = self.position(&member.id).unwrap_or_else(|| {
-            self.agents.push(Agent {
+            self.push_agent(Agent {
                 id: member.id.clone(),
                 key: member.handle.clone(),
                 name: member.handle.clone(),
@@ -723,8 +846,7 @@ impl Campaign {
                 state: State::Ready,
                 folder: member.working_dir.clone().or_else(|| self.folder.clone()),
                 ..Default::default()
-            });
-            self.agents.len() - 1
+            })
         });
         let agent = &mut self.agents[i];
         agent.usage = member.usage.clone();
@@ -753,8 +875,7 @@ impl Campaign {
         let entry = match (message.sender_kind.as_str(), from) {
             ("agent", Some(i)) => {
                 let agent = &mut self.agents[i];
-                agent.live.clear();
-                agent.flow.restart();
+                agent.clear_live();
                 agent.provider = message.provider.clone().or(agent.provider.take());
                 agent.ended = Some(at);
                 agent.say(&text);

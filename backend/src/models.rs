@@ -24,6 +24,27 @@ pub enum Topology {
     Dag,
 }
 
+impl Topology {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Legion => "legion",
+            Self::Swarm => "swarm",
+            Self::Council => "council",
+            Self::Dag => "dag",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "legion" => Self::Legion,
+            "swarm" => Self::Swarm,
+            "council" => Self::Council,
+            "dag" => Self::Dag,
+            _ => Self::Legion,
+        }
+    }
+}
+
 
 /// Lifecycle state of a mission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -544,6 +565,109 @@ impl SwarmEventKind {
     /// Live-only events are far too many to be worth storing.
     pub fn is_live_only(self) -> bool {
         matches!(self, Self::AgentChunk | Self::AgentThinking)
+    }
+
+    /// Whether the UI/follower needs a supplementary database record for this event.
+    pub fn needs_extra(self) -> bool {
+        matches!(
+            self,
+            Self::MissionCreated
+                | Self::MissionCompleted
+                | Self::MissionFailed
+                | Self::MissionCancelled
+                | Self::TaskQueued
+                | Self::TaskSpawned
+                | Self::TaskCompleted
+                | Self::TaskFailed
+                | Self::BoardMessagePosted
+                | Self::BoardAgentEnlisted
+                | Self::BoardAgentStateChanged
+                | Self::BoardStatusChanged
+        )
+    }
+
+    /// Durable milestones flush any buffered telemetry events in one transaction.
+    pub fn flushes_event_buffer(self) -> bool {
+        matches!(
+            self,
+            Self::MissionCreated
+                | Self::PlanCreated
+                | Self::MissionCompleted
+                | Self::MissionFailed
+                | Self::MissionCancelled
+                | Self::TaskCompleted
+                | Self::TaskFailed
+                | Self::BoardCreated
+                | Self::BoardMessagePosted
+                | Self::BoardStatusChanged
+        )
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MissionCreated => "mission_created",
+            Self::MissionStatusChanged => "mission_status_changed",
+            Self::PlanCreated => "plan_created",
+            Self::TaskQueued => "task_queued",
+            Self::TaskStarted => "task_started",
+            Self::TaskSpawned => "task_spawned",
+            Self::AgentLog => "agent_log",
+            Self::AgentChunk => "agent_chunk",
+            Self::AgentThinking => "agent_thinking",
+            Self::AgentSaid => "agent_said",
+            Self::AgentAssigned => "agent_assigned",
+            Self::AgentToolUse => "agent_tool_use",
+            Self::AgentToolResult => "agent_tool_result",
+            Self::TaskCompleted => "task_completed",
+            Self::TaskFailed => "task_failed",
+            Self::TaskRevisionRequested => "task_revision_requested",
+            Self::CriticVerdict => "critic_verdict",
+            Self::BlackboardUpdated => "blackboard_updated",
+            Self::AgentMessage => "agent_message",
+            Self::ProviderFallback => "provider_fallback",
+            Self::MissionCompleted => "mission_completed",
+            Self::MissionFailed => "mission_failed",
+            Self::MissionCancelled => "mission_cancelled",
+            Self::BoardCreated => "board_created",
+            Self::BoardAgentEnlisted => "board_agent_enlisted",
+            Self::BoardAgentStateChanged => "board_agent_state_changed",
+            Self::BoardMessagePosted => "board_message_posted",
+            Self::BoardStatusChanged => "board_status_changed",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "mission_created" => Self::MissionCreated,
+            "mission_status_changed" => Self::MissionStatusChanged,
+            "plan_created" => Self::PlanCreated,
+            "task_queued" => Self::TaskQueued,
+            "task_started" => Self::TaskStarted,
+            "task_spawned" => Self::TaskSpawned,
+            "agent_log" => Self::AgentLog,
+            "agent_chunk" => Self::AgentChunk,
+            "agent_thinking" => Self::AgentThinking,
+            "agent_said" => Self::AgentSaid,
+            "agent_assigned" => Self::AgentAssigned,
+            "agent_tool_use" => Self::AgentToolUse,
+            "agent_tool_result" => Self::AgentToolResult,
+            "task_completed" => Self::TaskCompleted,
+            "task_failed" => Self::TaskFailed,
+            "task_revision_requested" => Self::TaskRevisionRequested,
+            "critic_verdict" => Self::CriticVerdict,
+            "blackboard_updated" => Self::BlackboardUpdated,
+            "agent_message" => Self::AgentMessage,
+            "provider_fallback" => Self::ProviderFallback,
+            "mission_completed" => Self::MissionCompleted,
+            "mission_failed" => Self::MissionFailed,
+            "mission_cancelled" => Self::MissionCancelled,
+            "board_created" => Self::BoardCreated,
+            "board_agent_enlisted" => Self::BoardAgentEnlisted,
+            "board_agent_state_changed" => Self::BoardAgentStateChanged,
+            "board_message_posted" => Self::BoardMessagePosted,
+            "board_status_changed" => Self::BoardStatusChanged,
+            _ => Self::AgentLog,
+        }
     }
 }
 

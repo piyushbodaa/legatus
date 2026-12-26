@@ -138,12 +138,37 @@ impl Depth {
     }
 
     pub fn nearest(self, color: Color, ground: bool) -> Color {
+        match self {
+            Self::Full => return color,
+            Self::None => return if matches!(color, Color::Rgb(..)) { Color::Reset } else { color },
+            Self::Indexed => {
+                // Fast-path common constant palette colors without floating-point distance scans.
+                if color == GROUND {
+                    return Color::Indexed(233);
+                } else if color == RAISED {
+                    return Color::Indexed(234);
+                } else if color == HOVER {
+                    return Color::Indexed(235);
+                } else if color == TEXT {
+                    return Color::Indexed(252);
+                } else if color == SOFT {
+                    return Color::Indexed(247);
+                } else if color == DIM {
+                    return Color::Indexed(242);
+                } else if color == FAINT {
+                    return Color::Indexed(239);
+                } else if color == BRIGHT {
+                    return Color::Indexed(255);
+                }
+            }
+            Self::Basic if ground && matches!(color, Color::Rgb(..)) => return Color::Black,
+            Self::Basic => {}
+        }
         let Some((r, g, b)) = parts(color) else { return color };
         match self {
             Self::Full => color,
             Self::Indexed => Color::Indexed(indexed(r, g, b)),
             Self::None => Color::Reset,
-            // Sixteen colours have no quiet greys. Black at least carries every other colour.
             Self::Basic if ground => Color::Black,
             Self::Basic => basic(r, g, b),
         }

@@ -168,12 +168,16 @@ pub struct Legion {
 impl Legion {
     /// With `still`, they stand in place from the start and never move.
     pub fn new(now: Instant, still: bool) -> Self {
-        let places = Shape::Name.places(name_points().len());
+        static NAME_PLACES: std::sync::OnceLock<Vec<Point>> = std::sync::OnceLock::new();
+        let places = NAME_PLACES.get_or_init(|| {
+            let pts = name_points();
+            Shape::Name.places(pts.len())
+        });
         let long_ago = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
         Self {
             soldiers: places
-                .into_iter()
-                .map(|to| Soldier { from: (to.0 - FIELD.0 as f32 * 0.7 - 8.0, to.1), to })
+                .iter()
+                .map(|&to| Soldier { from: (to.0 - FIELD.0 as f32 * 0.7 - 8.0, to.1), to })
                 .collect(),
             shape: Shape::Name,
             ordered: if still { long_ago } else { now },

@@ -156,9 +156,10 @@ fn labels(app: &mut App, area: Rect, buf: &mut Buffer, receivers: Option<Vec<Str
 
     // Top right: where it happens.
     let room = wide.saturating_sub(taken + 10);
-    let branch = app.branch.as_deref().filter(|_| app.place() == app.folder.display().to_string());
+    let place = app.place();
+    let branch = app.branch.as_deref().filter(|_| place == app.folder.display().to_string());
     let branch = branch.filter(|b| width(b) + 12 < room).map(String::from);
-    let folder = short_path(&app.place(), room.saturating_sub(branch.as_ref().map_or(0, |b| width(b) + 3)));
+    let folder = short_path(&place, room.saturating_sub(branch.as_ref().map_or(0, |b| width(b) + 3)));
     let mut spans = vec![span(folder, theme::SOFT)];
     if let Some(branch) = branch {
         spans.extend([dot(), span(branch, theme::DIM)]);
@@ -200,15 +201,26 @@ fn labels(app: &mut App, area: Rect, buf: &mut Buffer, receivers: Option<Vec<Str
         }
         spans
     };
-    let count = match chosen.len() {
-        0 => vec![span("no agent CLI found", theme::BAD)],
-        1 => named(true),
-        n => vec![span(format!("{n} cohorts"), theme::SOFT)],
+    let terms_width = spans_width(&terms);
+    let fits = |s: &[Span]| !s.is_empty() && spans_width(s) + terms_width <= room;
+    let mut spans = {
+        let full = named(false);
+        if fits(&full) {
+            full
+        } else {
+            let short = named(true);
+            if fits(&short) {
+                short
+            } else {
+                let count = match chosen.len() {
+                    0 => vec![span("no agent CLI found", theme::BAD)],
+                    1 => short,
+                    n => vec![span(format!("{n} cohorts"), theme::SOFT)],
+                };
+                if fits(&count) { count } else { Vec::new() }
+            }
+        }
     };
-    let mut spans = [named(false), named(true), count]
-        .into_iter()
-        .find(|s| !s.is_empty() && spans_width(s) + spans_width(&terms) <= room)
-        .unwrap_or_default();
     if spans.is_empty() {
         return;
     }
@@ -219,8 +231,9 @@ fn labels(app: &mut App, area: Rect, buf: &mut Buffer, receivers: Option<Vec<Str
 
 /// A path with `~` for the home folder, cut at the front if it is long.
 pub fn short_path(path: &str, max: usize) -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let path = match path.strip_prefix(&home) {
+    static HOME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let home = HOME.get_or_init(|| std::env::var("HOME").unwrap_or_default());
+    let path = match path.strip_prefix(home.as_str()) {
         Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => format!("~{rest}"),
         _ => path.to_string(),
     };

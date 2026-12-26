@@ -157,7 +157,7 @@ impl CliJob<'_> {
 
         let temp_files = std::mem::take(&mut self.temp_files);
         let mut unit = Unit::new(child, temp_files);
-        let mut lines = BufReader::new(stdout);
+        let mut lines = BufReader::with_capacity(64 * 1024, stdout);
         let mut line = Vec::new();
         let mut live = Live::new(req);
         let mut session_id = req.resume_session_id.clone();
@@ -529,11 +529,13 @@ impl<'a> Live<'a> {
 /// Checks if a consolidated multi-block `Whole` message only differs from concatenated
 /// streamed `Part` deltas by paragraph separators (`\n\n`).
 fn same_without_blank_lines(whole: &str, parts: &str) -> bool {
-    if whole.trim() == parts.trim() {
+    let (w, p) = (whole.trim(), parts.trim());
+    if w == p {
         return true;
     }
-    let strip = |s: &str| s.chars().filter(|c| !matches!(c, '\r' | '\n')).collect::<String>();
-    strip(whole.trim()) == strip(parts.trim())
+    w.bytes()
+        .filter(|&b| b != b'\r' && b != b'\n')
+        .eq(p.bytes().filter(|&b| b != b'\r' && b != b'\n'))
 }
 
 /// How many CLIs are running, in the whole process.
@@ -676,6 +678,9 @@ pub fn worth_retrying(message: &str) -> bool {
 
 /// Strip ANSI CSI and OSC escape sequences from error/plain text.
 pub fn strip_ansi(text: &str) -> String {
+    if !text.as_bytes().contains(&0x1b) {
+        return text.to_string();
+    }
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -735,7 +740,11 @@ pub fn with_instructions(req: &BackendRequest) -> String {
 /// Find a CLI's program, or say plainly that it is missing.
 pub fn locate(provider: &str, label: &str, binary: &str) -> Result<PathBuf> {
     which::which(binary).map_err(|_| {
-        LegatusError::provider_err(provider, format!("{label} is not installed (`{binary}` was not found)"), false)
+        LegatusError::provider_err(
+            provider,
+            format!("{label} is not installed (`{binary}` was not found)"),
+            false,
+        )
     })
 }
 

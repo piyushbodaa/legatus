@@ -189,8 +189,11 @@ pub(super) fn cohort_name(army: &Army, agent: &Agent) -> String {
 
 /// How an agent is doing, in one character.
 pub(super) fn mark(app: &App, agent: &Agent, seed: usize) -> Span<'static> {
-    let color = cohort_color(&app.army, agent);
-    match agent.state {
+    mark_state(app, agent.state, cohort_color(&app.army, agent), seed)
+}
+
+pub(super) fn mark_state(app: &App, state: State, color: Color, seed: usize) -> Span<'static> {
+    match state {
         State::Working => span(app.tent(seed), color),
         State::Review => span(app.tent(seed), theme::LINK),
         State::Waiting => span("·", theme::DIM),
