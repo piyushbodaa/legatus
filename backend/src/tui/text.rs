@@ -3,15 +3,31 @@
 use crate::tui::theme;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 pub fn width(text: &str) -> usize {
+    if text.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        return text.len();
+    }
     text.width()
 }
 
 /// Cut to `max` columns, with a mark where something is missing.
 pub fn fit(text: &str, max: usize) -> String {
+    if text.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        if text.len() <= max {
+            return text.to_string();
+        }
+        if max == 0 {
+            return String::new();
+        }
+        let mut out = String::with_capacity(max + 2);
+        out.push_str(&text[..max - 1]);
+        out.push('…');
+        return out;
+    }
     if width(text) <= max {
         return text.to_string();
     }
@@ -37,6 +53,13 @@ pub fn first_line(text: &str) -> &str {
 
 /// Terminal escape codes, tabs and other control characters would tear up the screen.
 pub fn plain(text: &str) -> String {
+    plain_cow(text).into_owned()
+}
+
+pub(crate) fn plain_cow(text: &str) -> Cow<'_, str> {
+    if text.bytes().all(|b| b == b'\n' || (b >= 0x20 && b != 0x7f)) {
+        return Cow::Borrowed(text);
+    }
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -74,7 +97,7 @@ pub fn plain(text: &str) -> String {
             c => out.push(c),
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 pub fn line_width(line: &Line) -> usize {
@@ -86,25 +109,39 @@ pub fn line_width(line: &Line) -> usize {
 pub fn wrap(spans: Vec<Span<'static>>, max: usize, hang: Vec<Span<'static>>) -> Vec<Line<'static>> {
     let hang_width: usize = hang.iter().map(|s| width(&s.content)).sum();
     let max = max.max(hang_width + 4);
+    // Fast path: single line that already fits without any wrapping.
+    let total_width: usize = spans.iter().map(|s| width(&s.content)).sum();
+    if total_width <= max {
+        let mut line: Vec<Span<'static>> = Vec::with_capacity(spans.len());
+        for span in spans {
+            push_str(&mut line, &span.content, span.style);
+        }
+        return vec![Line::from(line)];
+    }
+
     let mut lines: Vec<Vec<Span<'static>>> = vec![Vec::new()];
     let mut used = 0;
-    let mut word: Vec<Span<'static>> = Vec::new();
+    let mut word: Vec<(&str, Style)> = Vec::new();
     let mut word_width = 0;
     // Room to break lines only matters once something other than the hang or leading spaces is on the line.
     let mut empty = true;
 
-    let mut place = |word: &mut Vec<Span<'static>>,
-                     word_width: &mut usize,
-                     used: &mut usize,
-                     empty: &mut bool,
-                     is_space: bool| {
+    let place = |lines: &mut Vec<Vec<Span<'static>>>,
+                 word: &mut Vec<(&str, Style)>,
+                 word_width: &mut usize,
+                 used: &mut usize,
+                 empty: &mut bool,
+                 is_space: bool| {
         if word.is_empty() {
             return;
         }
         if *used + *word_width > max && !*empty {
             // The space before the word is not needed at the end of a line.
             if let Some(last) = lines.last_mut() {
-                while last.last().is_some_and(|s| s.content.chars().all(|c| c == ' ')) {
+                while last
+                    .last()
+                    .is_some_and(|s| s.content.bytes().all(|b| b == b' '))
+                {
                     last.pop();
                 }
             }
@@ -112,20 +149,21 @@ pub fn wrap(spans: Vec<Span<'static>>, max: usize, hang: Vec<Span<'static>>) -> 
             *used = hang_width;
             *empty = true;
         }
-        for piece in word.drain(..) {
-            if *used + width(&piece.content) <= max {
-                *used += width(&piece.content);
-                push(lines.last_mut().expect("there is a line"), piece);
+        for (piece, style) in word.drain(..) {
+            let pw = width(piece);
+            if *used + pw <= max {
+                *used += pw;
+                push_str(lines.last_mut().expect("there is a line"), piece, style);
                 continue;
             }
             // Longer than a whole line: break it anywhere.
-            let style = piece.style;
             let mut part = String::new();
-            for g in piece.content.graphemes(true) {
+            for g in piece.graphemes(true) {
                 let gw = width(g);
                 if *used + gw > max && (*used > hang_width || !part.is_empty()) {
                     if !part.is_empty() {
-                        push(lines.last_mut().expect("there is a line"), Span::styled(std::mem::take(&mut part), style));
+                        push_str(lines.last_mut().expect("there is a line"), &part, style);
+                        part.clear();
                     }
                     lines.push(hang.clone());
                     *used = hang_width;
@@ -133,7 +171,9 @@ pub fn wrap(spans: Vec<Span<'static>>, max: usize, hang: Vec<Span<'static>>) -> 
                 *used += gw;
                 part.push_str(g);
             }
-            push(lines.last_mut().expect("there is a line"), Span::styled(part, style));
+            if !part.is_empty() {
+                push_str(lines.last_mut().expect("there is a line"), &part, style);
+            }
         }
         *word_width = 0;
         if !is_space {
@@ -141,84 +181,193 @@ pub fn wrap(spans: Vec<Span<'static>>, max: usize, hang: Vec<Span<'static>>) -> 
         }
     };
 
-    for span in spans {
-        for piece in span.content.split_word_bounds() {
-            if piece.chars().all(|c| c == ' ') && !piece.is_empty() {
-                place(&mut word, &mut word_width, &mut used, &mut empty, false);
-                if used + piece.len() <= max && !(empty && used == hang_width && hang_width > 0) {
-                    word.push(Span::styled(piece.to_string(), span.style));
-                    word_width = piece.len();
-                    // A space belongs to neither word, so it is placed at once.
-                    place(&mut word, &mut word_width, &mut used, &mut empty, true);
+    for span in &spans {
+        let style = span.style;
+        let text = span.content.as_ref();
+        if text.is_ascii() {
+            // Fast ASCII word/space segmentation (no Unicode UAX #29 tables or String allocs).
+            let bytes = text.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                let start = i;
+                if bytes[i] == b' ' {
+                    while i < bytes.len() && bytes[i] == b' ' {
+                        i += 1;
+                    }
+                    let piece = &text[start..i];
+                    place(&mut lines, &mut word, &mut word_width, &mut used, &mut empty, false);
+                    if used + piece.len() <= max && !(empty && used == hang_width && hang_width > 0) {
+                        word.push((piece, style));
+                        word_width = piece.len();
+                        place(&mut lines, &mut word, &mut word_width, &mut used, &mut empty, true);
+                    }
+                } else {
+                    while i < bytes.len() && bytes[i] != b' ' {
+                        i += 1;
+                    }
+                    let piece = &text[start..i];
+                    word.push((piece, style));
+                    word_width += piece.len();
                 }
-            } else {
-                word.push(Span::styled(piece.to_string(), span.style));
-                word_width += width(piece);
+            }
+        } else {
+            for piece in text.split_word_bounds() {
+                if !piece.is_empty() && piece.bytes().all(|b| b == b' ') {
+                    place(&mut lines, &mut word, &mut word_width, &mut used, &mut empty, false);
+                    if used + piece.len() <= max && !(empty && used == hang_width && hang_width > 0) {
+                        word.push((piece, style));
+                        word_width = piece.len();
+                        place(&mut lines, &mut word, &mut word_width, &mut used, &mut empty, true);
+                    }
+                } else {
+                    word.push((piece, style));
+                    word_width += width(piece);
+                }
             }
         }
     }
-    place(&mut word, &mut word_width, &mut used, &mut empty, false);
+    place(&mut lines, &mut word, &mut word_width, &mut used, &mut empty, false);
     lines.into_iter().map(Line::from).collect()
 }
 
 /// Join neighbours of the same style, so there is less to draw.
-fn push(line: &mut Vec<Span<'static>>, piece: Span<'static>) {
-    if piece.content.is_empty() {
+fn push_str(line: &mut Vec<Span<'static>>, text: &str, style: Style) {
+    if text.is_empty() {
         return;
     }
     match line.last_mut() {
-        Some(last) if last.style == piece.style => last.content.to_mut().push_str(&piece.content),
-        _ => line.push(piece),
+        Some(last) if last.style == style => last.content.to_mut().push_str(text),
+        _ => line.push(Span::styled(text.to_string(), style)),
     }
 }
 
 /// Remove the notes agents leave for Legatus. They are shown in their own place.
 pub fn without_directives(text: &str) -> String {
-    let mut text = text.to_string();
-    for tag in ["BLACKBOARD", "MESSAGE", "SPAWN_TASK", "ENLIST"] {
-        let (open, close) = (format!("[[{tag}"), format!("[[/{tag}]]"));
-        while let Some(start) = text.find(&open) {
-            let end = text[start..].find(&close).map_or(text.len(), |i| start + i + close.len());
-            text.replace_range(start..end, "");
+    if !text.contains("[[") {
+        return text.trim().to_string();
+    }
+    const TAGS: [(&str, &str); 4] = [
+        ("[[BLACKBOARD", "[[/BLACKBOARD]]"),
+        ("[[MESSAGE", "[[/MESSAGE]]"),
+        ("[[SPAWN_TASK", "[[/SPAWN_TASK]]"),
+        ("[[ENLIST", "[[/ENLIST]]"),
+    ];
+    let mut buf = text.to_string();
+    for (open, close) in TAGS {
+        while let Some(start) = buf.find(open) {
+            let end = buf[start..]
+                .find(close)
+                .map_or(buf.len(), |i| start + i + close.len());
+            buf.replace_range(start..end, "");
         }
     }
-    text.trim().to_string()
+    buf.trim().to_string()
 }
 
 /// Markdown as lines that fit into `max` columns.
 pub fn markdown(source: &str, max: usize, base: Style) -> Vec<Line<'static>> {
-    let source = plain(source);
+    markdown_limited(source, max, base, None).0
+}
+
+/// Render at most `glimpse` lines of Markdown (or `glimpse + 1` if there is only 1 extra line),
+/// and count any remaining lines without allocating spans, strings, or syntax highlighting.
+/// Returns `(rendered_lines, hidden_lines)`.
+pub fn markdown_glimpse(
+    source: &str,
+    max: usize,
+    base: Style,
+    glimpse: usize,
+) -> (Vec<Line<'static>>, usize) {
+    markdown_limited(source, max, base, Some(glimpse))
+}
+
+fn markdown_limited(
+    source: &str,
+    max: usize,
+    base: Style,
+    glimpse: Option<usize>,
+) -> (Vec<Line<'static>>, usize) {
+    let source = plain_cow(source);
     let mut out: Vec<Line<'static>> = Vec::new();
+    let mut total_lines: usize = 0;
+    let mut last_was_blank = true;
     let mut lines = source.lines().peekable();
-    let blank = |out: &mut Vec<Line<'static>>| {
-        if out.last().is_some_and(|l| line_width(l) > 0) {
-            out.push(Line::default());
+
+    let count_only = |out: &[Line<'static>], total: usize| -> bool {
+        glimpse.is_some_and(|g| out.len() > g + 1 && total > g + 1)
+    };
+
+    let push_blank = |out: &mut Vec<Line<'static>>, total: &mut usize, last_blank: &mut bool| {
+        if !*last_blank {
+            if !count_only(out, *total) {
+                out.push(Line::default());
+            }
+            *total += 1;
+            *last_blank = true;
         }
+    };
+
+    let push_lines = |out: &mut Vec<Line<'static>>,
+                      total: &mut usize,
+                      last_blank: &mut bool,
+                      added: Vec<Line<'static>>| {
+        if let Some(last) = added.last() {
+            *last_blank = line_width(last) == 0;
+        }
+        *total += added.len();
+        out.extend(added);
     };
 
     while let Some(raw) = lines.next() {
         let line = raw.trim_end();
         let body = line.trim_start();
         let indent = (line.len() - body.len()).min(12);
+        let skipping = count_only(&out, total_lines);
 
         if let Some(fence) = ["```", "~~~"].into_iter().find(|f| body.starts_with(f)) {
-            let language = body.trim_start_matches(['`', '~']).trim().to_lowercase();
+            let language = if skipping {
+                String::new()
+            } else {
+                body.trim_start_matches(['`', '~']).trim().to_lowercase()
+            };
+            push_blank(&mut out, &mut total_lines, &mut last_was_blank);
+            if skipping {
+                let inner = max.saturating_sub(4).max(8);
+                let mut had_code = false;
+                for l in lines.by_ref() {
+                    if l.trim_start().starts_with(fence) {
+                        break;
+                    }
+                    let stripped = strip_spaces_prefix(l, indent);
+                    total_lines += count_wrapped_plain(stripped, inner, 0);
+                    had_code = true;
+                }
+                if had_code {
+                    last_was_blank = false;
+                }
+                if lines.peek().is_some_and(|l| !l.trim().is_empty()) {
+                    total_lines += 1;
+                    last_was_blank = true;
+                }
+                continue;
+            }
             let mut code = Vec::new();
             for l in lines.by_ref() {
                 if l.trim_start().starts_with(fence) {
                     break;
                 }
-                code.push(l.strip_prefix(&" ".repeat(indent)).unwrap_or(l).to_string());
+                code.push(strip_spaces_prefix(l, indent).to_string());
             }
-            blank(&mut out);
-            out.extend(code_block(&code, &language, max));
+            push_lines(&mut out, &mut total_lines, &mut last_was_blank, code_block(&code, &language, max));
             if lines.peek().is_some_and(|l| !l.trim().is_empty()) {
                 out.push(Line::default());
+                total_lines += 1;
+                last_was_blank = true;
             }
             continue;
         }
         if body.is_empty() {
-            blank(&mut out);
+            push_blank(&mut out, &mut total_lines, &mut last_was_blank);
             continue;
         }
         if body.starts_with('|') && lines.peek().is_some_and(|l| is_table_rule(l)) {
@@ -227,48 +376,172 @@ pub fn markdown(source: &str, max: usize, base: Style) -> Vec<Line<'static>> {
             while let Some(l) = lines.next_if(|l| l.trim_start().starts_with('|')) {
                 rows.push(table_row(l.trim()));
             }
-            blank(&mut out);
-            out.extend(table(&rows, max, base));
+            push_blank(&mut out, &mut total_lines, &mut last_was_blank);
+            let tbl = table(&rows, max, base);
+            if skipping {
+                if !tbl.is_empty() {
+                    total_lines += tbl.len();
+                    last_was_blank = false;
+                }
+            } else {
+                push_lines(&mut out, &mut total_lines, &mut last_was_blank, tbl);
+            }
             continue;
         }
         let level = body.bytes().take_while(|b| *b == b'#').count();
         if (1..=6).contains(&level) && body[level..].starts_with(' ') {
-            blank(&mut out);
-            let style = if level <= 2 { theme::bold(theme::BRIGHT) } else { theme::bold(theme::TEXT) };
-            out.extend(wrap(inline(body[level..].trim(), style), max, Vec::new()));
+            push_blank(&mut out, &mut total_lines, &mut last_was_blank);
+            let heading = body[level..].trim();
+            if skipping {
+                total_lines += count_wrapped_inline(heading, max, 0);
+                last_was_blank = false;
+            } else {
+                let style = if level <= 2 { theme::bold(theme::BRIGHT) } else { theme::bold(theme::TEXT) };
+                push_lines(&mut out, &mut total_lines, &mut last_was_blank, wrap(inline(heading, style), max, Vec::new()));
+            }
             continue;
         }
         if (body.starts_with("---") || body.starts_with("***") || body.starts_with("___"))
             && body.chars().all(|c| "-*_ ".contains(c))
         {
-            out.push(Line::styled("─".repeat(max.min(48)), theme::fg(theme::EDGE)));
+            if !skipping {
+                out.push(Line::styled("─".repeat(max.min(48)), theme::fg(theme::EDGE)));
+            }
+            total_lines += 1;
+            last_was_blank = false;
             continue;
         }
         if let Some(quote) = body.strip_prefix('>') {
-            let bar = || Span::styled("▎ ", theme::fg(theme::EDGE_ACTIVE));
-            let mut spans = vec![bar()];
-            spans.extend(inline(quote.trim(), base.fg(theme::SOFT)));
-            out.extend(wrap(spans, max, vec![bar()]));
+            let text = quote.trim();
+            if skipping {
+                total_lines += count_wrapped_inline(text, max, 2);
+                last_was_blank = false;
+            } else {
+                let bar = || Span::styled("▎ ", theme::fg(theme::EDGE_ACTIVE));
+                let mut spans = vec![bar()];
+                spans.extend(inline(text, base.fg(theme::SOFT)));
+                push_lines(&mut out, &mut total_lines, &mut last_was_blank, wrap(spans, max, vec![bar()]));
+            }
             continue;
         }
         let (mark, rest) = list_item(body);
         if let Some(mark) = mark {
-            let pad = " ".repeat(indent);
-            let hang = " ".repeat(indent + width(&mark));
-            let mut spans = vec![Span::raw(pad), Span::styled(mark, theme::fg(theme::SOFT))];
-            spans.extend(inline(rest, base));
-            out.extend(wrap(spans, max, vec![Span::raw(hang)]));
+            let hang_w = indent + width(&mark);
+            if skipping {
+                total_lines += count_wrapped_inline(rest, max, hang_w);
+                last_was_blank = false;
+            } else {
+                let pad = " ".repeat(indent);
+                let hang = " ".repeat(hang_w);
+                let mut spans = vec![Span::raw(pad), Span::styled(mark, theme::fg(theme::SOFT))];
+                spans.extend(inline(rest, base));
+                push_lines(&mut out, &mut total_lines, &mut last_was_blank, wrap(spans, max, vec![Span::raw(hang)]));
+            }
             continue;
         }
-        let pad = " ".repeat(indent);
-        let mut spans = vec![Span::raw(pad.clone())];
-        spans.extend(inline(body, base));
-        out.extend(wrap(spans, max, vec![Span::raw(pad)]));
+        if skipping {
+            total_lines += count_wrapped_inline(body, max, indent);
+            last_was_blank = false;
+        } else {
+            let pad = " ".repeat(indent);
+            let mut spans = vec![Span::raw(pad.clone())];
+            spans.extend(inline(body, base));
+            push_lines(&mut out, &mut total_lines, &mut last_was_blank, wrap(spans, max, vec![Span::raw(pad)]));
+        }
+    }
+    if last_was_blank && total_lines > 0 {
+        total_lines -= 1;
+        if out.last().is_some_and(|l| line_width(l) == 0) {
+            out.pop();
+        }
     }
     while out.last().is_some_and(|l| line_width(l) == 0) {
         out.pop();
     }
-    out
+    let Some(g) = glimpse else {
+        return (out, 0);
+    };
+    let hidden = total_lines.saturating_sub(g);
+    if hidden > 1 {
+        out.truncate(g);
+        (out, hidden)
+    } else {
+        (out, 0)
+    }
+}
+
+fn strip_spaces_prefix(s: &str, max_spaces: usize) -> &str {
+    let bytes = s.as_bytes();
+    if bytes.len() >= max_spaces && bytes[..max_spaces].iter().all(|&b| b == b' ') {
+        &s[max_spaces..]
+    } else {
+        s
+    }
+}
+
+/// Count how many lines `text` wraps into with a `hang_width` prefix, without allocations.
+fn count_wrapped_plain(text: &str, max: usize, hang_width: usize) -> usize {
+    let max = max.max(hang_width + 4);
+    let avail = max.saturating_sub(hang_width).max(1);
+    let w = width(text);
+    if hang_width + w <= max {
+        return 1;
+    }
+    if text.is_ascii() {
+        let bytes = text.as_bytes();
+        let mut lines = 1usize;
+        let mut used = hang_width;
+        let mut empty = true;
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b' ' {
+                let start = i;
+                while i < bytes.len() && bytes[i] == b' ' {
+                    i += 1;
+                }
+                let sp = i - start;
+                if used + sp <= max && !(empty && used == hang_width && hang_width > 0) {
+                    used += sp;
+                }
+            } else {
+                let start = i;
+                while i < bytes.len() && bytes[i] != b' ' {
+                    i += 1;
+                }
+                let ww = i - start;
+                if used + ww > max && !empty {
+                    lines += 1;
+                    used = hang_width;
+                }
+                if used + ww <= max {
+                    used += ww;
+                } else {
+                    let rem = ww.saturating_sub(max.saturating_sub(used));
+                    lines += rem.div_ceil(avail);
+                    let tail = rem % avail;
+                    used = hang_width + if tail == 0 { avail } else { tail };
+                }
+                empty = false;
+            }
+        }
+        return lines;
+    }
+    w.div_ceil(avail).max(1)
+}
+
+fn count_wrapped_inline(text: &str, max: usize, hang_width: usize) -> usize {
+    if !text
+        .bytes()
+        .any(|b| matches!(b, b'`' | b'*' | b'_' | b'[' | b'\\'))
+    {
+        return count_wrapped_plain(text, max, hang_width);
+    }
+    let max = max.max(hang_width + 4);
+    if hang_width + width(text) <= max {
+        return 1;
+    }
+    let spans = inline(text, Style::new());
+    wrap(spans, max, vec![Span::raw(" ".repeat(hang_width))]).len()
 }
 
 fn list_item(body: &str) -> (Option<String>, &str) {
@@ -293,6 +566,16 @@ fn list_item(body: &str) -> (Option<String>, &str) {
 
 /// Bold, italics, code and links within a line.
 pub fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
+    if !text
+        .bytes()
+        .any(|b| matches!(b, b'`' | b'*' | b'_' | b'[' | b'\\'))
+    {
+        return if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![Span::styled(text.to_string(), base)]
+        };
+    }
     let mut out = Vec::new();
     let mut plain = String::new();
     let mut rest = text;
@@ -301,9 +584,22 @@ pub fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
             out.push(Span::styled(std::mem::take(plain), base));
         }
     };
-    while let Some(c) = rest.chars().next() {
+    while !rest.is_empty() {
+        // Bulk-copy plain text up to the next inline markup character.
+        let next_special = rest
+            .bytes()
+            .position(|b| matches!(b, b'`' | b'*' | b'_' | b'[' | b'\\'))
+            .unwrap_or(rest.len());
+        if next_special > 0 {
+            plain.push_str(&rest[..next_special]);
+            rest = &rest[next_special..];
+            if rest.is_empty() {
+                break;
+            }
+        }
+        let b = rest.as_bytes()[0];
         let word_before = plain.chars().last().is_some_and(char::is_alphanumeric);
-        if c == '`' {
+        if b == b'`' {
             let ticks = rest.bytes().take_while(|b| *b == b'`').count();
             let fence = &rest[..ticks];
             if let Some(end) = rest[ticks..].find(fence) {
@@ -314,31 +610,36 @@ pub fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
                 continue;
             }
         }
-        let marked = ["**", "__", "*", "_"].into_iter().find_map(|mark| {
-            let inner = rest.strip_prefix(mark)?;
-            // `snake_case` and `2 * 3` are not emphasis.
-            if inner.starts_with([' ', '*', '_']) || (mark.starts_with('_') && word_before) {
-                return None;
+        if b == b'*' || b == b'_' {
+            let marks: [&str; 2] = if b == b'*' { ["**", "*"] } else { ["__", "_"] };
+            let marked = marks.into_iter().find_map(|mark| {
+                let inner = rest.strip_prefix(mark)?;
+                // `snake_case` and `2 * 3` are not emphasis.
+                if inner.starts_with([' ', '*', '_']) || (b == b'_' && word_before) {
+                    return None;
+                }
+                let end = inner
+                    .find(mark)
+                    .filter(|e| *e > 0 && !inner[..*e].ends_with(' '))?;
+                let after = inner[end + mark.len()..].chars().next();
+                if b == b'_' && after.is_some_and(char::is_alphanumeric) {
+                    return None;
+                }
+                let style = if mark.len() == 2 {
+                    base.fg(theme::BRIGHT).add_modifier(Modifier::BOLD)
+                } else {
+                    base.add_modifier(Modifier::ITALIC)
+                };
+                Some((inline(&inner[..end], style), &inner[end + mark.len()..]))
+            });
+            if let Some((spans, after)) = marked {
+                flush(&mut plain, &mut out);
+                out.extend(spans);
+                rest = after;
+                continue;
             }
-            let end = inner.find(mark).filter(|e| *e > 0 && !inner[..*e].ends_with(' '))?;
-            let after = inner[end + mark.len()..].chars().next();
-            if mark.starts_with('_') && after.is_some_and(char::is_alphanumeric) {
-                return None;
-            }
-            let style = if mark.len() == 2 {
-                base.fg(theme::BRIGHT).add_modifier(Modifier::BOLD)
-            } else {
-                base.add_modifier(Modifier::ITALIC)
-            };
-            Some((inline(&inner[..end], style), &inner[end + mark.len()..]))
-        });
-        if let Some((spans, after)) = marked {
-            flush(&mut plain, &mut out);
-            out.extend(spans);
-            rest = after;
-            continue;
         }
-        if c == '['
+        if b == b'['
             && let Some((label, after)) = rest[1..].split_once("](")
             && let Some((url, after)) = after.split_once(')')
             && !label.contains('[')
@@ -352,7 +653,7 @@ pub fn inline(text: &str, base: Style) -> Vec<Span<'static>> {
             rest = after;
             continue;
         }
-        if c == '\\' && rest[1..].starts_with(|c: char| c.is_ascii_punctuation()) {
+        if b == b'\\' && rest[1..].starts_with(|c: char| c.is_ascii_punctuation()) {
             rest = &rest[1..];
         }
         let c = rest.chars().next().unwrap_or_default();
@@ -449,7 +750,7 @@ const KEYWORDS: &[&str] = &[
 
 /// Enough colour to see the shape of the code, without knowing every language.
 pub fn paint(line: &str, language: &str) -> Vec<Span<'static>> {
-    let line = plain(line);
+    let line = plain_cow(line);
     if language == "diff" || language == "patch" {
         let color = match line.chars().next() {
             Some('+') => theme::GOOD,
@@ -457,16 +758,16 @@ pub fn paint(line: &str, language: &str) -> Vec<Span<'static>> {
             Some('@') => theme::LINK,
             _ => theme::SOFT,
         };
-        return vec![Span::styled(line, theme::fg(color))];
+        return vec![Span::styled(line.into_owned(), theme::fg(color))];
     }
     if matches!(language, "text" | "txt" | "console" | "output" | "log") {
-        return vec![Span::styled(line, theme::fg(theme::TEXT))];
+        return vec![Span::styled(line.into_owned(), theme::fg(theme::TEXT))];
     }
     let hash_comments = !matches!(language, "rust" | "rs" | "js" | "ts" | "tsx" | "jsx" | "c" | "cpp" | "css" | "go" | "java");
-    let mut out = Vec::new();
-    let mut rest = line.as_str();
+    let mut out: Vec<Span<'static>> = Vec::new();
+    let mut rest = line.as_ref();
     let mut take = |rest: &mut &str, bytes: usize, color| {
-        out.push(Span::styled(rest[..bytes].to_string(), theme::fg(color)));
+        push_str(&mut out, &rest[..bytes], theme::fg(color));
         *rest = &rest[bytes..];
     };
     let mut at_start = true;
@@ -486,7 +787,9 @@ pub fn paint(line: &str, language: &str) -> Vec<Span<'static>> {
         } else if c.is_alphabetic() || c == '_' {
             let bytes = rest.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(rest.len());
             let word = &rest[..bytes];
-            let color = if KEYWORDS.contains(&word) || (word.chars().all(|c| c.is_ascii_uppercase()) && language == "sql") {
+            let color = if KEYWORDS.binary_search(&word).is_ok()
+                || (word.chars().all(|c| c.is_ascii_uppercase()) && language == "sql")
+            {
                 ratatui::style::Color::Rgb(0xbb, 0x9a, 0xf7)
             } else if c.is_uppercase() {
                 ratatui::style::Color::Rgb(0x73, 0xda, 0xca)
@@ -577,5 +880,27 @@ mod tests {
         assert_eq!(plain("\x1b]0;title\x1b\\ok\x1b(B!"), "ok!");
         let wrapped = md("  abcdefghijkl", 8);
         assert!(!wrapped[0].trim().is_empty(), "no blank first line: {wrapped:?}");
+    }
+
+    #[test]
+    fn markdown_glimpse_matches_full_markdown_prefix_and_hidden_count() {
+        let doc = "# Heading One\n\nParagraph with **bold** and `inline` words that will wrap nicely across columns.\n\n- bullet alpha item that is fairly long\n- [x] checked task item\n\n> quoted remark with *italics* inside\n\n```rust\nlet x = 42;\nlet y = x + 1;\n```\n\n| ColA | ColB |\n| --- | --- |\n| one | two |\n| three | four |\n\nFinal plain paragraph.";
+        for max in [24, 60, 100] {
+            let full = markdown(doc, max, Style::new());
+            for limit in [0, 1, 5, 10, 50] {
+                let (glimpse, hidden) = markdown_glimpse(doc, max, Style::new(), limit);
+                let expected_shown = full.len().min(limit);
+                assert_eq!(
+                    shown(&glimpse),
+                    shown(&full[..expected_shown]),
+                    "prefix mismatch for max={max}, limit={limit}"
+                );
+                assert_eq!(
+                    hidden,
+                    full.len().saturating_sub(limit),
+                    "hidden count mismatch for max={max}, limit={limit}"
+                );
+            }
+        }
     }
 }

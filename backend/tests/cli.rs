@@ -194,3 +194,54 @@ fn muster_and_recall_look_beyond_the_first_page_of_history() {
     assert!(store.is_recalled("order-2").unwrap());
     assert!(!store.is_recalled("order-3").unwrap());
 }
+
+#[test]
+fn sync_and_batched_board_cli_commands_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let created = json_output(
+        cli(
+            &dir,
+            &[
+                "board",
+                "create",
+                "Ops Room",
+                "--agents",
+                "architect:alpha,backend:zulu,reviewer:alpha",
+                "--message",
+                "@architect kick off",
+                "--json",
+            ],
+        ),
+        true,
+    );
+    let board_id = created["board"]["id"].as_str().unwrap().to_string();
+    assert_eq!(created["agents"].as_array().unwrap().len(), 3);
+    assert!(created["messages"].as_array().unwrap().len() >= 4);
+
+    let list = json_output(cli(&dir, &["board", "list", "--json"]), true);
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["id"], board_id);
+
+    let enlist = cli(&dir, &["board", "enlist", &board_id, "qa", "--route", "zulu"]);
+    assert!(enlist.status.success(), "{enlist:?}");
+
+    let inspect = json_output(cli(&dir, &["board", "inspect", &board_id, "--json"]), true);
+    assert_eq!(inspect["agents"].as_array().unwrap().len(), 4);
+
+    let graph = json_output(cli(&dir, &["board", "graph", "--board", &board_id, "--json"]), true);
+    assert_eq!(graph["totals"]["total_boards"], 1);
+    assert_eq!(graph["totals"]["total_agents"], 4);
+    assert!(graph["totals"]["total_edges"].as_u64().unwrap() >= 3);
+
+    assert!(cli(&dir, &["board", "pause", &board_id]).status.success());
+    let paused = json_output(cli(&dir, &["board", "inspect", &board_id, "--json"]), true);
+    assert_eq!(paused["board"]["status"], "paused");
+
+    assert!(cli(&dir, &["board", "resume", &board_id]).status.success());
+    let resumed = json_output(cli(&dir, &["board", "inspect", &board_id, "--json"]), true);
+    assert_eq!(resumed["board"]["status"], "active");
+
+    assert!(cli(&dir, &["board", "stop", &board_id]).status.success());
+    let stopped = json_output(cli(&dir, &["board", "inspect", &board_id, "--json"]), true);
+    assert_eq!(stopped["board"]["status"], "stopped");
+}

@@ -347,6 +347,7 @@ impl OrchestratorEngine {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
         crate::providers::cli::all_stopped(limit.saturating_sub(start.elapsed())).await;
+        let _ = self.store.flush_events();
     }
 
     /// Missions running at this moment.

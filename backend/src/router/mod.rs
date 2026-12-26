@@ -126,20 +126,37 @@ impl ModelRouter {
     }
 
     pub fn route_summaries(&self) -> Vec<RouteSummary> {
-        let ready_map: BTreeMap<String, bool> = self
-            .registry
-            .statuses()
-            .into_iter()
-            .map(|s| (s.name, s.enabled && s.ready))
+        let statuses = self.registry.statuses();
+        self.route_summaries_from_statuses(&statuses)
+    }
+
+    pub fn route_summaries_from_statuses(&self, statuses: &[ProviderStatus]) -> Vec<RouteSummary> {
+        Self::route_summaries_from_routes(&self.routes, statuses)
+    }
+
+    pub fn route_summaries_from_config(
+        cfg: &LegatusConfig,
+        statuses: &[ProviderStatus],
+    ) -> Vec<RouteSummary> {
+        Self::route_summaries_from_routes(&cfg.routes, statuses)
+    }
+
+    fn route_summaries_from_routes(
+        routes: &BTreeMap<String, RouteConfig>,
+        statuses: &[ProviderStatus],
+    ) -> Vec<RouteSummary> {
+        let ready_map: BTreeMap<&str, bool> = statuses
+            .iter()
+            .map(|s| (s.name.as_str(), s.enabled && s.ready))
             .collect();
 
-        self.routes
+        routes
             .iter()
             .map(|(name, rc)| {
                 let ready_targets = rc
                     .targets
                     .iter()
-                    .filter(|t| *ready_map.get(*t).unwrap_or(&false))
+                    .filter(|t| *ready_map.get(t.as_str()).unwrap_or(&false))
                     .cloned()
                     .collect();
                 RouteSummary {
@@ -352,10 +369,20 @@ impl ModelRouter {
                 self.events.emit(assigned);
 
                 let in_flight = InFlightGuard::new(&rt.in_flight);
+                let is_last_try = attempt == attempts && idx + 1 == candidates.len();
+                let err_sink = if is_last_try {
+                    req.stream_sink.clone()
+                } else {
+                    None
+                };
                 let outcome = if timeout_secs > 0 {
                     // Use a child cancel token so timeouts ask the CLI to stop gracefully first.
-                    let mut timed_req = req.clone();
-                    let child_cancel = req.cancel.child_token();
+                    let mut timed_req = if is_last_try {
+                        std::mem::take(&mut req)
+                    } else {
+                        req.clone()
+                    };
+                    let child_cancel = timed_req.cancel.child_token();
                     timed_req.cancel = child_cancel.clone();
                     let exec_fut = reg.backend.execute(timed_req);
                     tokio::pin!(exec_fut);
@@ -368,12 +395,17 @@ impl ModelRouter {
                         }
                     }
                 } else {
-                    reg.backend.execute(req.clone()).await
+                    let next_req = if is_last_try {
+                        std::mem::take(&mut req)
+                    } else {
+                        req.clone()
+                    };
+                    reg.backend.execute(next_req).await
                 };
                 // Retry backoff consumes no execution capacity.
                 drop((in_flight, global_permit, provider_permit));
                 if outcome.is_err()
-                    && let Some(sink) = &req.stream_sink
+                    && let Some(sink) = req.stream_sink.as_ref().or(err_sink.as_ref())
                 {
                     sink(StreamSignal::BrokenOff);
                 }

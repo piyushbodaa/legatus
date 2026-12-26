@@ -5,7 +5,7 @@ use crate::army::Army;
 use crate::tui::app::{App, Hit};
 use crate::tui::model::{Agent, Campaign, Entry, Phase, Planned, State, Step, Tone, looks_like_json, titles_so_far};
 use crate::tui::motion::{duration, shimmer};
-use crate::tui::text::{fit, line_width, markdown, plain, width, wrap};
+use crate::tui::text::{fit, line_width, markdown, markdown_glimpse, plain, width, wrap};
 use crate::tui::theme::{self, mix};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -81,14 +81,18 @@ pub fn log_entry(campaign: &Campaign, army: &Army, entry: usize, wide: usize) ->
             let agent = &campaign.agents[*agent];
             let sign = if *ok { span("✓", theme::GOOD) } else { span("✗", theme::BAD) };
             let mut lines = vec![title(army, agent, sign, time)];
-            let mut body = markdown(text, wide - 2, if *ok { base } else { theme::fg(theme::SOFT) });
+            let style = if *ok { base } else { theme::fg(theme::SOFT) };
             // On a board this is the answer. Elsewhere it is a part, and the report follows.
-            let hidden = if campaign.is_board { 0 } else { body.len().saturating_sub(GLIMPSE) };
-            if hidden > 1 {
-                body.truncate(GLIMPSE);
-                body.push(Line::from(span(format!("{hidden} more lines"), theme::FAINT)));
-            }
-            lines.extend(body.into_iter().map(indent));
+            let mut body = if campaign.is_board {
+                markdown(text, wide - 2, style)
+            } else {
+                let (mut rendered, hidden) = markdown_glimpse(text, wide - 2, style, GLIMPSE);
+                if hidden > 1 {
+                    rendered.push(Line::from(span(format!("{hidden} more lines"), theme::FAINT)));
+                }
+                rendered
+            };
+            lines.extend(body.drain(..).map(indent));
             lines
         }
         Entry::Report { text, .. } => {

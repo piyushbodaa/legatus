@@ -15,8 +15,8 @@ use parking_lot::Mutex;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use std::time::Duration;
+use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use uuid::Uuid;
@@ -47,6 +47,7 @@ pub struct BoardEngine {
     router: ModelRouter,
     runtimes: Arc<Mutex<HashMap<String, BoardRuntime>>>,
     slots: Arc<Mutex<HashMap<(String, String), AgentSlot>>>,
+    idle_notify: Arc<Notify>,
 }
 
 impl BoardEngine {
@@ -63,6 +64,7 @@ impl BoardEngine {
             router,
             runtimes: Arc::new(Mutex::new(HashMap::new())),
             slots: Arc::new(Mutex::new(HashMap::new())),
+            idle_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -104,10 +106,14 @@ impl BoardEngine {
             updated_at: now,
         };
 
-        self.store.insert_board(&board)?;
-        self.ensure_board_runtime(&board);
+        // Validate and prepare all initial agents in memory so board + agents + events commit
+        // in ONE SQLite transaction instead of 1 + 2N separate commits.
+        let mut seen_handles = HashSet::with_capacity(req.agents.len());
+        let mut enlisted = Vec::with_capacity(req.agents.len());
+        let mut initial_briefs: Vec<(String, String)> = Vec::new();
+        let mut batch_events = Vec::with_capacity(1 + req.agents.len());
 
-        self.events.emit(
+        batch_events.push(
             SwarmEvent::new(
                 &board.id,
                 SwarmEventKind::BoardCreated,
@@ -124,16 +130,85 @@ impl BoardEngine {
             })),
         );
 
-        // Enlist initial agents (defer initial_brief posting until all agents are registered so rosters are complete).
-        let mut initial_briefs: Vec<(String, String)> = Vec::new();
         for mut agent_req in req.agents {
             let brief = agent_req.initial_brief.take();
-            let enlisted = self.enlist_agent(&board.id, agent_req)?;
+            let handle = normalize_handle(&agent_req.handle)?;
+            if !seen_handles.insert(handle.clone()) {
+                return Err(LegatusError::Validation(format!(
+                    "agent '@{handle}' is already enlisted on board '{}'",
+                    board.name
+                )));
+            }
+            let agent = BoardAgent {
+                id: Uuid::new_v4().to_string(),
+                board_id: board.id.clone(),
+                handle: handle.clone(),
+                role: if agent_req.role.trim().is_empty() {
+                    "legionnaire".to_string()
+                } else {
+                    agent_req.role.trim().to_string()
+                },
+                department: agent_req
+                    .department
+                    .filter(|d| !d.trim().is_empty())
+                    .unwrap_or_else(|| board.department.clone()),
+                route: if agent_req.route.trim().is_empty() {
+                    "cli-legion".to_string()
+                } else {
+                    agent_req.route.trim().to_string()
+                },
+                model_override: agent_req.model_override,
+                system_prompt: agent_req.system_prompt,
+                working_dir: agent_req.working_dir.or_else(|| board.working_dir.clone()),
+                use_worktree: agent_req.use_worktree,
+                state: BoardAgentState::Waiting,
+                session_id: None,
+                last_provider: None,
+                last_model: None,
+                last_seen_seq: 0,
+                messages_sent: 0,
+                messages_received: 0,
+                usage: UsageStats::default(),
+                created_at: now,
+                last_active_at: None,
+            };
+            batch_events.push(
+                SwarmEvent::new(
+                    &board.id,
+                    SwarmEventKind::BoardAgentEnlisted,
+                    format!(
+                        "Enlisted @{} ({}) on board '{}' via route '{}'",
+                        agent.handle, agent.role, board.name, agent.route
+                    ),
+                )
+                .with_agent(&agent.handle)
+                .with_data(json!({
+                    "board_id": board.id,
+                    "handle": agent.handle,
+                    "role": agent.role,
+                    "route": agent.route,
+                    "department": agent.department,
+                })),
+            );
             if let Some(b) = brief
-                && !b.trim().is_empty() {
-                    initial_briefs.push((enlisted.handle, b));
-                }
+                && !b.trim().is_empty()
+            {
+                initial_briefs.push((handle, b));
+            }
+            enlisted.push(agent);
         }
+
+        self.store.create_board_batch(&board, &enlisted, &batch_events)?;
+        self.ensure_board_runtime(&board);
+        for ev in batch_events {
+            self.events.emit_live_only(ev);
+        }
+
+        let has_initial_posts = !initial_briefs.is_empty()
+            || req
+                .initial_message
+                .as_deref()
+                .is_some_and(|m| !m.trim().is_empty());
 
         for (handle, brief) in initial_briefs {
             let _ = self.post_message(
@@ -147,18 +222,27 @@ impl BoardEngine {
         }
 
         if let Some(msg) = req.initial_message
-            && !msg.trim().is_empty() {
-                let _ = self.post_message(
-                    &board.id,
-                    PostBoardMessageRequest {
-                        sender: "human".to_string(),
-                        sender_kind: "human".to_string(),
-                        content: msg,
-                    },
-                );
-            }
+            && !msg.trim().is_empty()
+        {
+            let _ = self.post_message(
+                &board.id,
+                PostBoardMessageRequest {
+                    sender: "human".to_string(),
+                    sender_kind: "human".to_string(),
+                    content: msg,
+                },
+            );
+        }
 
-        self.store.get_board_detail(&board.id)
+        if has_initial_posts {
+            self.store.get_board_detail(&board.id)
+        } else {
+            Ok(BoardDetail {
+                board,
+                agents: enlisted,
+                messages: Vec::new(),
+            })
+        }
     }
 
     pub fn enlist_agent(&self, board_id: &str, req: EnlistAgentRequest) -> Result<BoardAgent> {
@@ -173,9 +257,9 @@ impl BoardEngine {
         dynamic: bool,
     ) -> Result<BoardAgent> {
         const MAX_DYNAMIC_BOARD_AGENTS: usize = 32;
-        let board = self.store.get_board(board_id)?;
+        let (board, legacy_budget) = self.store.get_board_with_legacy_budget(board_id)?;
         if req.initial_brief.as_deref().is_some_and(|b| !b.trim().is_empty())
-            && let Some(limit) = self.store.board_legacy_budget_usd(board_id)?
+            && let Some(limit) = legacy_budget
         {
             return Err(LegatusError::Validation(format!(
                 "board '{}' has a saved ${limit:.2} spending limit, which is no longer supported; start a new campaign to continue without a spending limit",
@@ -321,84 +405,31 @@ impl BoardEngine {
             return Err(LegatusError::Validation("message `content` cannot be empty".into()));
         }
 
-        let board = self.store.get_board(board_id)?;
-        if sender_kind != "agent"
-            && let Some(limit) = self.store.board_legacy_budget_usd(board_id)?
-        {
-            return Err(LegatusError::Validation(format!(
-                "board '{}' has a saved ${limit:.2} spending limit, which is no longer supported; start a new campaign to continue without a spending limit",
-                board.name
-            )));
-        }
         let sender_norm = sender.trim().trim_start_matches('@').to_lowercase();
         let mentions = extract_mentions(&content, &sender_norm);
+        let check_legacy = sender_kind != "agent";
 
         let msg = BoardMessage {
             id: Uuid::new_v4().to_string(),
-            board_id: board.id.clone(),
+            board_id: board_id.to_string(),
             seq: 0,
-            sender: sender_norm.clone(),
-            sender_kind: sender_kind.clone(),
-            mentions: mentions.clone(),
+            sender: sender_norm,
+            sender_kind,
+            mentions,
             content,
             hop_depth,
-            provider: provider.clone(),
-            model: model.clone(),
+            provider,
+            model,
             duration_ms,
             usage,
             created_at: Utc::now(),
         };
 
-        let saved = self.store.insert_board_message(msg)?;
-
-        self.events.emit(
-            SwarmEvent::new(
-                &board.id,
-                SwarmEventKind::BoardMessagePosted,
-                format!(
-                    "#{} [@{}] {}",
-                    saved.seq,
-                    saved.sender,
-                    truncate_str(&saved.content, 180)
-                ),
-            )
-            .with_agent(&saved.sender)
-            .with_data(json!({
-                "board_id": saved.board_id,
-                "seq": saved.seq,
-                "sender": saved.sender,
-                "sender_kind": saved.sender_kind,
-                "mentions": saved.mentions,
-                "hop_depth": saved.hop_depth,
-                "provider": saved.provider,
-                "model": saved.model,
-            })),
-        );
-
-        // Trigger reactive wakeups if the board is active and within safety limits.
-        if board.status == BoardStatus::Active
-            && saved.seq < board.max_messages
-            && hop_depth < board.max_hops
-            && !mentions.is_empty()
-        {
-            let agents = self.store.list_board_agents(&board.id)?;
-            let mention_all = mentions.iter().any(|m| m == "all");
-            let mention_set: HashSet<&str> = mentions.iter().map(String::as_str).collect();
-
-            for agent in agents {
-                if agent.handle == sender_norm {
-                    continue;
-                }
-                if matches!(agent.state, BoardAgentState::Paused | BoardAgentState::Stopped) {
-                    continue;
-                }
-                if mention_all || mention_set.contains(agent.handle.as_str()) {
-                    let _ = self
-                        .store
-                        .increment_agent_received(&board.id, &agent.handle);
-                    self.schedule_wakeup(&board, &agent.handle, hop_depth + 1);
-                }
-            }
+        let (saved, board, wake_handles, ev) =
+            self.store.post_board_message_tx(msg, check_legacy)?;
+        self.events.emit_live_only(ev);
+        for handle in &wake_handles {
+            self.schedule_wakeup(&board, handle, hop_depth + 1);
         }
 
         Ok(saved)
@@ -484,44 +515,18 @@ impl BoardEngine {
                     break;
                 }
 
-                // Check board still active & under message cap.
-                let Ok(b) = engine.store.get_board(&board_id) else {
+                // Load board, agent, and unread messages under ONE lock.
+                let Ok((b, agent, unread, max_seq)) =
+                    engine.store.load_board_turn_unread(&board_id, &handle)
+                else {
                     break;
                 };
-                if b.status != BoardStatus::Active || b.message_count >= b.max_messages {
+                if b.status != BoardStatus::Active
+                    || b.message_count >= b.max_messages
+                    || matches!(agent.state, BoardAgentState::Paused | BoardAgentState::Stopped)
+                {
                     break;
                 }
-
-                let Ok(agent) = engine.store.get_board_agent(&board_id, &handle) else {
-                    break;
-                };
-                if matches!(agent.state, BoardAgentState::Paused | BoardAgentState::Stopped) {
-                    break;
-                }
-
-                // Fetch unread messages since this agent's last watermark, advancing past
-                // self-messages in batches so >200 messages never stall the agent.
-                let mut seen = agent.last_seen_seq;
-                let mut unread = Vec::new();
-                loop {
-                    let batch = engine
-                        .store
-                        .list_board_messages(&board_id, seen, 200)
-                        .unwrap_or_default();
-                    let full = batch.len() == 200;
-                    if let Some(last) = batch.last() {
-                        seen = last.seq;
-                    }
-                    for m in batch {
-                        if m.sender != handle {
-                            unread.push(m);
-                        }
-                    }
-                    if !full || unread.len() >= 200 {
-                        break;
-                    }
-                }
-                let max_seq = seen;
                 if unread.is_empty() {
                     if max_seq > agent.last_seen_seq {
                         let _ = engine.store.advance_board_agent_seq(&board_id, &handle, max_seq);
@@ -573,12 +578,11 @@ impl BoardEngine {
                     }
                 };
 
-                // Transition agent Waiting -> Working.
-                let _ = engine.store.update_board_agent_state(
-                    &board_id,
-                    &handle,
-                    BoardAgentState::Working,
-                );
+                // Transition agent Waiting -> Working and load roster under ONE lock.
+                let roster = engine
+                    .store
+                    .begin_board_agent_turn(&board_id, &handle)
+                    .unwrap_or_default();
                 engine.events.emit(
                     SwarmEvent::new(
                         &board_id,
@@ -594,11 +598,6 @@ impl BoardEngine {
                         "unread_count": unread.len(),
                     })),
                 );
-
-                let roster = engine
-                    .store
-                    .list_board_agents(&board_id)
-                    .unwrap_or_default();
                 let (sys_prompt, user_prompt) = build_board_turn_prompts(&b, &agent, &roster, &unread);
                 let fresh_prompt = agent
                     .session_id
@@ -658,19 +657,25 @@ impl BoardEngine {
 
                 match res {
                     Ok(resp) => {
-                        let _ = engine.store.record_board_agent_turn(
-                            &board_id,
-                            &handle,
-                            resp.session_id.as_deref(),
-                            &resp.provider,
-                            &resp.model,
-                            max_seq,
-                            &resp.usage,
-                        );
+                        let enlist_reqs = if current_hop < b.max_hops
+                            && resp.content.contains("[[ENLIST ")
+                        {
+                            extract_enlist_directives(&resp.content)
+                        } else {
+                            Vec::new()
+                        };
 
-                        // Process any dynamic `[[ENLIST ...]]` directives emitted by the agent.
-                        if current_hop < b.max_hops {
-                            for enlist_req in extract_enlist_directives(&resp.content) {
+                        if !enlist_reqs.is_empty() {
+                            let _ = engine.store.record_board_agent_turn(
+                                &board_id,
+                                &handle,
+                                resp.session_id.as_deref(),
+                                &resp.provider,
+                                &resp.model,
+                                max_seq,
+                                &resp.usage,
+                            );
+                            for enlist_req in enlist_reqs {
                                 if let Err(e) = engine.enlist_agent_internal(
                                     &board_id,
                                     enlist_req,
@@ -680,23 +685,64 @@ impl BoardEngine {
                                     warn!("dynamic board enlist ignored: {e}");
                                 }
                             }
-                        }
-
-                        // Post the agent's reply back onto the Message Board (which cascades `@mentions`!).
-                        if !resp.content.trim().is_empty()
-                            && let Err(e) = engine.post_message_internal(
-                                &board_id,
-                                handle.clone(),
-                                "agent".to_string(),
-                                resp.content,
-                                current_hop,
-                                Some(resp.provider),
-                                Some(resp.model),
-                                resp.duration_ms,
-                                resp.usage,
-                            ) {
+                            if !resp.content.trim().is_empty()
+                                && let Err(e) = engine.post_message_internal(
+                                    &board_id,
+                                    handle.clone(),
+                                    "agent".to_string(),
+                                    resp.content,
+                                    current_hop,
+                                    Some(resp.provider),
+                                    Some(resp.model),
+                                    resp.duration_ms,
+                                    resp.usage,
+                                )
+                            {
                                 warn!("failed posting board reply from @{handle}: {e}");
                             }
+                        } else {
+                            // Fast common path: record turn stats AND post reply + wakeups +
+                            // events in ONE SQLite transaction.
+                            let reply = if !resp.content.trim().is_empty() {
+                                let mentions = extract_mentions(&resp.content, &handle);
+                                Some(BoardMessage {
+                                    id: Uuid::new_v4().to_string(),
+                                    board_id: board_id.clone(),
+                                    seq: 0,
+                                    sender: handle.clone(),
+                                    sender_kind: "agent".to_string(),
+                                    mentions,
+                                    content: resp.content,
+                                    hop_depth: current_hop,
+                                    provider: Some(resp.provider.clone()),
+                                    model: Some(resp.model.clone()),
+                                    duration_ms: resp.duration_ms,
+                                    usage: resp.usage.clone(),
+                                    created_at: Utc::now(),
+                                })
+                            } else {
+                                None
+                            };
+                            match engine.store.record_board_turn_and_post_tx(
+                                &board_id,
+                                &handle,
+                                resp.session_id.as_deref(),
+                                &resp.provider,
+                                &resp.model,
+                                max_seq,
+                                &resp.usage,
+                                reply,
+                            ) {
+                                Ok(Some((_saved, board, wake_handles, ev))) => {
+                                    engine.events.emit_live_only(ev);
+                                    for wake in &wake_handles {
+                                        engine.schedule_wakeup(&board, wake, current_hop + 1);
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(e) => warn!("failed posting board reply from @{handle}: {e}"),
+                            }
+                        }
                     }
                     Err(LegatusError::Cancelled(_)) => {
                         // It was told to stop, so these messages are not work left to do.
@@ -770,15 +816,22 @@ impl BoardEngine {
                 slot.running = false;
             }
         }
-        let state = match self.store.get_board_agent(board_id, handle).map(|a| a.state) {
-            Ok(BoardAgentState::Working) => BoardAgentState::Waiting,
-            // Sent away while it was working. Whoever is watching has not heard of it yet.
-            Ok(BoardAgentState::Stopped) => BoardAgentState::Stopped,
-            _ => return None,
-        };
-        if let Err(e) = self.set_agent_state(board_id, handle, state) {
-            warn!("could not record that @{handle} is done: {e}");
+        match self.store.finish_board_agent_work(board_id, handle) {
+            Ok(Some(state)) => {
+                self.events.emit(
+                    SwarmEvent::new(
+                        board_id,
+                        SwarmEventKind::BoardAgentStateChanged,
+                        format!("@{handle} is {}", state.as_str()),
+                    )
+                    .with_agent(handle)
+                    .with_data(json!({ "board_id": board_id, "handle": handle, "state": state.as_str() })),
+                );
+            }
+            Ok(None) => {}
+            Err(e) => warn!("could not record that @{handle} is done: {e}"),
         }
+        self.idle_notify.notify_waiters();
         None
     }
 
@@ -853,7 +906,6 @@ impl BoardEngine {
     }
 
     pub fn stop_board(&self, board_id: &str) -> Result<SwarmBoard> {
-        let _ = self.store.get_board(board_id)?;
         if let Some(rt) = self.runtimes.lock().remove(board_id) {
             rt.board_cancel.cancel();
         }
@@ -867,20 +919,15 @@ impl BoardEngine {
             }
             slots.retain(|(bid, _), slot| bid != board_id || slot.running);
         }
-        self.store.update_board_status(board_id, BoardStatus::Stopped)?;
-        for agent in self.store.list_board_agents(board_id)? {
-            let _ = self.store.update_board_agent_state(
-                board_id,
-                &agent.handle,
-                BoardAgentState::Stopped,
-            );
-        }
-        self.events.emit(SwarmEvent::new(
+        let ev = SwarmEvent::new(
             board_id,
             SwarmEventKind::BoardStatusChanged,
             "Board stopped and all running CLI agents terminated",
-        ));
-        self.store.get_board(board_id)
+        );
+        let board = self.store.stop_board_tx(board_id, Some(&ev))?;
+        self.events.emit_live_only(ev);
+        self.idle_notify.notify_waiters();
+        Ok(board)
     }
 
     fn set_agent_state(&self, board_id: &str, handle: &str, state: BoardAgentState) -> Result<()> {
@@ -954,16 +1001,31 @@ impl BoardEngine {
 
     /// Wait until every agent on `board_id` returns to `waiting` (or `timeout` elapses).
     pub async fn wait_until_idle(&self, board_id: &str, timeout: Duration) -> Result<BoardDetail> {
-        let deadline = Instant::now() + timeout;
-        // Brief initial yield so freshly spawned wakeups register before polling idle.
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        while Instant::now() < deadline {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.idle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.is_board_idle(board_id) {
                 return self.store.get_board_detail(board_id);
             }
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return self.store.get_board_detail(board_id);
+            }
         }
-        self.store.get_board_detail(board_id)
+    }
+
+    /// Wait without an artificial polling delay until every agent on `board_id` becomes idle.
+    pub async fn wait_idle(&self, board_id: &str) {
+        loop {
+            let notified = self.idle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_board_idle(board_id) {
+                return;
+            }
+            notified.await;
+        }
     }
 
     pub fn graph(&self, board_id: Option<&str>) -> Result<SwarmGraph> {
@@ -1163,6 +1225,30 @@ fn parse_attr(header: &str, name: &str) -> Option<String> {
         offset = value_start;
     }
     None
+}
+
+pub(crate) fn build_board_message_event(saved: &BoardMessage) -> SwarmEvent {
+    SwarmEvent::new(
+        &saved.board_id,
+        SwarmEventKind::BoardMessagePosted,
+        format!(
+            "#{} [@{}] {}",
+            saved.seq,
+            saved.sender,
+            truncate_str(&saved.content, 180)
+        ),
+    )
+    .with_agent(&saved.sender)
+    .with_data(json!({
+        "board_id": saved.board_id,
+        "seq": saved.seq,
+        "sender": saved.sender,
+        "sender_kind": saved.sender_kind,
+        "mentions": saved.mentions,
+        "hop_depth": saved.hop_depth,
+        "provider": saved.provider,
+        "model": saved.model,
+    }))
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {

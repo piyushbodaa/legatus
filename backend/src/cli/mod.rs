@@ -6,9 +6,12 @@ mod print;
 
 use crate::army::{Army, Formation, Standing};
 use crate::config::LegatusConfig;
-use crate::models::{CreateMissionRequest, Topology};
+use crate::models::{CreateMissionRequest, MissionStatus, SwarmEvent, SwarmEventKind, Topology};
 use crate::orchestrator::OrchestratorEngine;
-use crate::store::{CampaignSummary, campaign_of};
+use crate::providers::ProviderRegistry;
+use crate::router::{ModelRouter, ProviderRuntimeStatus};
+use crate::router::circuit_breaker::{CircuitSnapshot, CircuitState};
+use crate::store::{CampaignSummary, Store, campaign_of};
 use crate::tui::{self, Start};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand};
@@ -272,19 +275,142 @@ pub fn why(error: &anyhow::Error) -> String {
     crate::tui::readable_error(&format!("{error:#}"))
 }
 
+/// Fast synchronous CLI entry point. Runs pure read/control commands directly without
+/// spinning up a Tokio runtime or provider engine, building a runtime lazily only for
+/// interactive TUI and active agent-execution commands.
+pub fn run_cli_sync(cli: Cli) -> Result<ExitCode> {
+    if let Some(Command::Init { output, force }) = &cli.command {
+        return init(&cli.dir.clone().unwrap_or_default().join(output), *force);
+    }
+    let is_sync_cmd = match &cli.command {
+        Some(
+            Command::Campaigns { .. }
+            | Command::Report { .. }
+            | Command::Recall { .. }
+            | Command::Muster { .. }
+            | Command::Missions { .. }
+            | Command::Inspect { .. },
+        ) => true,
+        Some(Command::Board { action }) => board::is_sync(action),
+        _ => false,
+    };
+    if is_sync_cmd {
+        return run_sync_command(cli);
+    }
+    let rt = if cli.is_interface() {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .context("failed starting async runtime")?
+    } else {
+        // Non-TUI orchestration commands are I/O-bound (CLI subprocesses + SQLite); a
+        // single-threaded reactor starts in ~40µs and avoids cross-thread SQLite mutex contention.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("failed starting async runtime")?
+    };
+    rt.block_on(run_cli(cli))
+}
+
+fn load_config_and_folder(cli: &Cli, drill: bool) -> Result<(LegatusConfig, PathBuf)> {
+    let mut config = if drill {
+        LegatusConfig::drill()
+    } else {
+        LegatusConfig::load(cli.config.as_deref())?
+    };
+    if let Some(db) = cli.db.clone().filter(|_| !drill) {
+        config.storage.database_path = db;
+    }
+    let folder = match &cli.dir {
+        Some(dir) => dir
+            .canonicalize()
+            .with_context(|| format!("there is no folder {}", dir.display()))?,
+        None => std::env::current_dir().context("the current folder is gone")?,
+    };
+    Ok((config, folder))
+}
+
+fn run_sync_command(cli: Cli) -> Result<ExitCode> {
+    let (config, folder) = load_config_and_folder(&cli, false)?;
+    let store = Store::open(&config.storage.database_path)
+        .with_context(|| "Legatus could not open its records")?;
+    let named_folder = cli.dir.is_some().then(|| folder.display().to_string());
+    let Some(command) = cli.command else {
+        unreachable!("handled before sync dispatch");
+    };
+    match command {
+        Command::Campaigns { limit, json } => {
+            let campaigns = store.list_campaigns(limit)?;
+            if json {
+                return print::json(&campaigns);
+            }
+            print::campaigns(&campaigns);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Report { campaign, full } => {
+            let (id, is_board) = find_on(&store, &campaign)?;
+            let army = Arc::new(Army::from_config_only(&config));
+            follow::report_sync(&store, army, &id, is_board, full)
+        }
+        Command::Recall { campaign } => recall_on(&store, campaign.as_deref()),
+        Command::Muster { json: true } => {
+            let registry = ProviderRegistry::from_config(&config);
+            let statuses = registry.statuses();
+            let router_routes = ModelRouter::route_summaries_from_config(&config, &statuses);
+            let runtime_statuses: Vec<ProviderRuntimeStatus> = statuses
+                .into_iter()
+                .map(|status| ProviderRuntimeStatus {
+                    status,
+                    in_flight: 0,
+                    circuit: CircuitSnapshot {
+                        state: CircuitState::Closed,
+                        consecutive_failures: 0,
+                        total_successes: 0,
+                        total_failures: 0,
+                    },
+                })
+                .collect();
+            print::json(&serde_json::json!({
+                "database": config.storage.database_path,
+                "providers": runtime_statuses,
+                "routes": router_routes,
+                "stats": store.get_system_stats()?,
+            }))
+        }
+        Command::Muster { json: false } => {
+            let registry = ProviderRegistry::from_config(&config);
+            let statuses = registry.statuses();
+            let army = Army::muster(&config, &statuses);
+            print::muster_sync(&store, &config, &army, &statuses, cli.config.as_deref())?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Board { action } => board::run_sync(&store, &config, action, named_folder),
+        Command::Missions { limit, json: true } => print::json(&store.list_missions(limit, 0)?),
+        Command::Missions { limit, json: false } => {
+            print::campaigns(&store.list_campaigns(limit)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Inspect { mission_id, json } => {
+            if json {
+                let id = store.resolve_mission(&mission_id)?;
+                return print::json(&store.get_mission_detail(&id)?);
+            }
+            let (_, campaign) = store.resolve_mission_and_campaign(&mission_id)?;
+            let army = Arc::new(Army::from_config_only(&config));
+            follow::report_sync(&store, army, &campaign, false, true)
+        }
+        _ => unreachable!("non-sync command dispatched to sync path"),
+    }
+}
+
 pub async fn run_cli(cli: Cli) -> Result<ExitCode> {
     if let Some(Command::Init { output, force }) = &cli.command {
         return init(&cli.dir.clone().unwrap_or_default().join(output), *force);
     }
     let drill = matches!(&cli.command, Some(Command::Drill { .. } | Command::Ui { demo: true, .. }));
-    let mut config = if drill { LegatusConfig::drill() } else { LegatusConfig::load(cli.config.as_deref())? };
-    if let Some(db) = cli.db.clone().filter(|_| !drill) {
-        config.storage.database_path = db;
-    }
-    let folder = match &cli.dir {
-        Some(dir) => dir.canonicalize().with_context(|| format!("there is no folder {}", dir.display()))?,
-        None => std::env::current_dir().context("the current folder is gone")?,
-    };
+    let (config, folder) = load_config_and_folder(&cli, drill)?;
     let engine = OrchestratorEngine::new(config)
         .with_context(|| "Legatus could not open its records")?;
 
@@ -464,10 +590,13 @@ impl Session {
             }
             Command::Recall { campaign } => self.recall(campaign.as_deref()),
             Command::Muster { json: true } => {
+                let provider_statuses = self.engine.router.provider_statuses();
+                let raw_statuses: Vec<_> =
+                    provider_statuses.iter().map(|s| s.status.clone()).collect();
                 print::json(&serde_json::json!({
                     "database": self.engine.config.storage.database_path,
-                    "providers": self.engine.router.provider_statuses(),
-                    "routes": self.engine.router.route_summaries(),
+                    "providers": provider_statuses,
+                    "routes": self.engine.router.route_summaries_from_statuses(&raw_statuses),
                     "stats": self.engine.store.get_system_stats()?,
                 }))
             }
@@ -523,21 +652,7 @@ impl Session {
 
     /// Find a campaign by the beginning of its id, or the latest one.
     fn find(&self, id: &str) -> Result<(String, bool)> {
-        let store = &self.engine.store;
-        if id == "last" {
-            let latest: Option<CampaignSummary> = store.list_campaigns(1)?.pop();
-            return latest.map(|c| (c.id, c.is_board)).ok_or_else(|| anyhow!("there are no campaigns yet"));
-        }
-        let mission_res = store.resolve_mission(id);
-        let board_res = store.resolve_board(id);
-        match (mission_res, board_res) {
-            (Err(e @ crate::error::LegatusError::Validation(_)), _)
-            | (_, Err(e @ crate::error::LegatusError::Validation(_))) => Err(e.into()),
-            (Ok(_), Ok(_)) => bail!("more than one campaign starts with '{id}'"),
-            (Ok(mission), Err(_)) => Ok((campaign_of(&store.get_mission(&mission)?).to_string(), false)),
-            (Err(_), Ok(board)) => Ok((board, true)),
-            (Err(_), Err(_)) => bail!("there is no campaign {id}. `legatus campaigns` lists them"),
-        }
+        find_on(&self.engine.store, id)
     }
 
     fn recall(&self, id: Option<&str>) -> Result<ExitCode> {
@@ -576,6 +691,75 @@ impl Session {
         println!("Recalled {}.", campaign.title);
         Ok(ExitCode::SUCCESS)
     }
+}
+
+/// Find a campaign by the beginning of its id, or the latest one, without decoding full rows.
+fn find_on(store: &Store, id: &str) -> Result<(String, bool)> {
+    if id == "last" {
+        let latest: Option<CampaignSummary> = store.list_campaigns(1)?.pop();
+        return latest
+            .map(|c| (c.id, c.is_board))
+            .ok_or_else(|| anyhow!("there are no campaigns yet"));
+    }
+    let mission_res = store.resolve_mission_and_campaign(id);
+    let board_res = store.resolve_board(id);
+    match (mission_res, board_res) {
+        (Err(e @ crate::error::LegatusError::Validation(_)), _)
+        | (_, Err(e @ crate::error::LegatusError::Validation(_))) => Err(e.into()),
+        (Ok(_), Ok(_)) => bail!("more than one campaign starts with '{id}'"),
+        (Ok((_, campaign)), Err(_)) => Ok((campaign, false)),
+        (Err(_), Ok(board)) => Ok((board, true)),
+        (Err(_), Err(_)) => bail!("there is no campaign {id}. `legatus campaigns` lists them"),
+    }
+}
+
+fn recall_on(store: &Store, id: Option<&str>) -> Result<ExitCode> {
+    let running = store.running_campaigns()?;
+    let campaign = if let Some(id) = id {
+        let (resolved, is_board) = find_on(store, id)?;
+        let Some(active) = running
+            .iter()
+            .find(|c| c.id == resolved && c.is_board == is_board)
+        else {
+            let title = if is_board {
+                store.get_board(&resolved)?.name
+            } else {
+                store.get_mission(&resolved)?.title
+            };
+            println!("{title} is not running.");
+            return Ok(ExitCode::SUCCESS);
+        };
+        active
+    } else {
+        match running.as_slice() {
+            [] => {
+                println!("Nothing is running.");
+                return Ok(ExitCode::SUCCESS);
+            }
+            [one] => one,
+            several => {
+                print::campaigns(several);
+                bail!("more than one campaign is running. Say which one to recall");
+            }
+        }
+    };
+    if campaign.is_board {
+        let ev = SwarmEvent::new(
+            &campaign.id,
+            SwarmEventKind::BoardStatusChanged,
+            "Board stopped and all running CLI agents terminated",
+        );
+        store.stop_board_tx(&campaign.id, Some(&ev))?;
+    } else {
+        store.update_mission_status(
+            &campaign.latest,
+            MissionStatus::Cancelled,
+            None,
+            Some("cancelled by operator"),
+        )?;
+    }
+    println!("Recalled {}.", campaign.title);
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Check the terms of an order before anybody is sent anywhere.

@@ -4,14 +4,17 @@
 use crate::army::{Army, formation_name};
 use crate::config::LegatusConfig;
 use crate::orchestrator::OrchestratorEngine;
-use crate::store::CampaignSummary;
+use crate::providers::ProviderStatus;
+use crate::store::{CampaignSummary, Store};
+use crate::tui::feed;
 use crate::tui::theme::{self, Depth};
 use crate::tui::{self, age, cohort_color, fit, short_path, width};
 use anyhow::Result;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde::Serialize;
-use std::io::{IsTerminal, Write};
+use std::fmt::Write as FmtWrite;
+use std::io::{BufWriter, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -36,13 +39,22 @@ impl Pen {
     }
 
     pub fn write(self, line: &Line) -> String {
-        let mut out = String::new();
+        let cap: usize = line.spans.iter().map(|s| s.content.len() + 12).sum();
+        let mut out = String::with_capacity(cap);
         for span in &line.spans {
-            let codes = self.depth.map_or(String::new(), |d| codes(line.style.patch(span.style), d));
-            if codes.is_empty() {
-                out.push_str(&span.content);
+            if let Some(depth) = self.depth {
+                let style = line.style.patch(span.style);
+                let mark = out.len();
+                if write_codes(&mut out, style, depth) {
+                    out.push('m');
+                    out.push_str(&span.content);
+                    out.push_str("\x1b[0m");
+                } else {
+                    out.truncate(mark);
+                    out.push_str(&span.content);
+                }
             } else {
-                out.push_str(&format!("\x1b[{codes}m{}\x1b[0m", span.content));
+                out.push_str(&span.content);
             }
         }
         out.truncate(out.trim_end().len());
@@ -50,33 +62,67 @@ impl Pen {
     }
 }
 
-fn codes(style: Style, depth: Depth) -> String {
-    let mut codes: Vec<String> = Vec::new();
+/// Appends `\x1b[<sgr>` directly to `out` without intermediate allocations. Returns true if
+/// any SGR code was emitted.
+fn write_codes(out: &mut String, style: Style, depth: Depth) -> bool {
+    let mut wrote = false;
+    let mut push = |out: &mut String, part: &str| {
+        if !wrote {
+            out.push_str("\x1b[");
+            wrote = true;
+        } else {
+            out.push(';');
+        }
+        out.push_str(part);
+    };
     if style.add_modifier.contains(Modifier::BOLD) {
-        codes.push("1".into());
+        push(out, "1");
     }
     if style.add_modifier.contains(Modifier::ITALIC) {
-        codes.push("3".into());
+        push(out, "3");
     }
     match style.fg {
         None | Some(Color::Reset) | Some(theme::TEXT | theme::BRIGHT) => {}
-        Some(theme::SOFT | theme::DIM | theme::FAINT | theme::EDGE | theme::EDGE_ACTIVE | theme::LINE) => {
-            codes.push("2".into());
+        Some(
+            theme::SOFT
+            | theme::DIM
+            | theme::FAINT
+            | theme::EDGE
+            | theme::EDGE_ACTIVE
+            | theme::LINE,
+        ) => {
+            push(out, "2");
         }
-        Some(color) => codes.extend(match depth.nearest(color, false) {
-            Color::Rgb(r, g, b) => Some(format!("38;2;{r};{g};{b}")),
-            Color::Indexed(i) => Some(format!("38;5;{i}")),
+        Some(color) => match depth.nearest(color, false) {
+            Color::Rgb(r, g, b) => {
+                if !wrote {
+                    out.push_str("\x1b[");
+                    wrote = true;
+                } else {
+                    out.push(';');
+                }
+                let _ = write!(out, "38;2;{r};{g};{b}");
+            }
+            Color::Indexed(i) => {
+                if !wrote {
+                    out.push_str("\x1b[");
+                    wrote = true;
+                } else {
+                    out.push(';');
+                }
+                let _ = write!(out, "38;5;{i}");
+            }
             // The ground is the terminal's own here, and may be light. These can be read on both.
-            Color::Red | Color::LightRed => Some("31".into()),
-            Color::Green | Color::LightGreen => Some("32".into()),
-            Color::Yellow | Color::LightYellow => Some("33".into()),
-            Color::Blue | Color::LightBlue => Some("94".into()),
-            Color::Magenta | Color::LightMagenta => Some("35".into()),
-            Color::Cyan | Color::LightCyan => Some("36".into()),
-            _ => None,
-        }),
+            Color::Red | Color::LightRed => push(out, "31"),
+            Color::Green | Color::LightGreen => push(out, "32"),
+            Color::Yellow | Color::LightYellow => push(out, "33"),
+            Color::Blue | Color::LightBlue => push(out, "94"),
+            Color::Magenta | Color::LightMagenta => push(out, "35"),
+            Color::Cyan | Color::LightCyan => push(out, "36"),
+            _ => {}
+        },
     }
-    codes.join(";")
+    wrote
 }
 
 /// Columns to write in: as many as there are, but no more than are pleasant to read.
@@ -93,7 +139,7 @@ pub fn clear_status() {
 }
 
 pub fn json(value: &impl Serialize) -> Result<ExitCode> {
-    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let mut out = BufWriter::with_capacity(64 * 1024, std::io::stdout().lock());
     serde_json::to_writer_pretty(&mut out, value)?;
     writeln!(out)?;
     out.flush()?;
@@ -117,12 +163,15 @@ pub fn short_id(id: &str) -> &str {
 
 pub fn campaigns(campaigns: &[CampaignSummary]) {
     let pen = Pen::stdout();
+    let mut out = BufWriter::new(std::io::stdout().lock());
     if campaigns.is_empty() {
-        println!("There are no campaigns yet. `legatus` starts one.");
+        let _ = writeln!(out, "There are no campaigns yet. `legatus` starts one.");
+        let _ = out.flush();
         return;
     }
     let wide = if pen.is_terminal() { columns() } else { 160 };
     let title = wide.saturating_sub(2 + 10 + 12 + 14 + 5).max(16);
+    let now = chrono::Utc::now();
     for c in campaigns {
         let running = tui::is_running(c);
         let sign = match c.status.as_str() {
@@ -143,41 +192,177 @@ pub fn campaigns(campaigns: &[CampaignSummary]) {
             Span::raw("  "),
             cell(formation_name(c.topology), 12, theme::SOFT),
             cell(&agents, 14, theme::SOFT),
-            span(age((chrono::Utc::now() - c.updated_at).num_seconds()), theme::DIM),
+            span(age((now - c.updated_at).num_seconds()), theme::DIM),
         ]);
-        println!("{}", pen.write(&line));
+        let _ = writeln!(out, "{}", pen.write(&line));
     }
+    let _ = out.flush();
 }
 
 pub async fn muster(engine: &OrchestratorEngine, army: &Army, config: Option<&Path>) -> Result<()> {
-    let pen = Pen::stdout();
-    let show = |spans: Vec<Span<'static>>| println!("{}", pen.write(&Line::from(spans)));
-
-    // Every built-in CLI is asked for its version at the same time.
-    let asked: Vec<_> = army
-        .cohorts
-        .iter()
-        .map(|c| {
-            c.binary
-                .clone()
-                .filter(|b| c.ready && c.kind != crate::config::ProviderKind::CustomCli && !b.contains('/') && !b.contains('\\'))
-        })
-        .map(|binary| tokio::spawn(async move { tui::feed::version(&binary?).await }))
+    let statuses: Vec<ProviderStatus> = engine
+        .router
+        .provider_statuses()
+        .into_iter()
+        .map(|p| p.status)
         .collect();
-    let mut versions = Vec::new();
-    for answer in asked {
-        versions.push(answer.await.ok().flatten().unwrap_or_default());
+    let versions = resolve_versions_async(&engine.store, army).await;
+    render_muster(&engine.store, &engine.config, army, &statuses, &versions, config)
+}
+
+/// Synchronous `legatus muster`: uses cached binary versions so warm runs need no subprocesses
+/// and no Tokio runtime, spawning a lightweight runtime only for uncached or changed binaries.
+pub fn muster_sync(
+    store: &Store,
+    legatus_cfg: &LegatusConfig,
+    army: &Army,
+    statuses: &[ProviderStatus],
+    config_path: Option<&Path>,
+) -> Result<()> {
+    let mut cache = feed::load_version_cache(store);
+    let mut versions: Vec<Option<String>> = Vec::with_capacity(army.cohorts.len());
+    let mut missing: Vec<(usize, String)> = Vec::new();
+
+    for (idx, cohort) in army.cohorts.iter().enumerate() {
+        let binary = cohort.binary.as_deref().filter(|b| {
+            cohort.ready
+                && cohort.kind != crate::config::ProviderKind::CustomCli
+                && !b.contains('/')
+                && !b.contains('\\')
+        });
+        let Some(binary) = binary else {
+            versions.push(Some(String::new()));
+            continue;
+        };
+        if let Some(hit) = feed::cached_version(&cache, binary) {
+            versions.push(Some(hit));
+        } else {
+            versions.push(None);
+            missing.push((idx, binary.to_string()));
+        }
     }
 
-    let paths: std::collections::HashMap<String, String> =
-        engine.router.provider_statuses().into_iter().map(|p| (p.status.name, p.status.detail)).collect();
+    if !missing.is_empty() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let probed: Vec<(usize, String, Option<String>)> = rt.block_on(async {
+            let handles: Vec<_> = missing
+                .into_iter()
+                .map(|(idx, binary)| {
+                    tokio::spawn(async move {
+                        let ver = feed::version(&binary).await;
+                        (idx, binary, ver)
+                    })
+                })
+                .collect();
+            let mut out = Vec::with_capacity(handles.len());
+            for h in handles {
+                if let Ok(item) = h.await {
+                    out.push(item);
+                }
+            }
+            out
+        });
+        let mut updated = false;
+        for (idx, binary, ver) in probed {
+            let text = ver.unwrap_or_default();
+            if !text.is_empty() && feed::record_cached_version(&mut cache, &binary, text.clone()) {
+                updated = true;
+            }
+            versions[idx] = Some(text);
+        }
+        if updated {
+            feed::save_version_cache(store, &cache);
+        }
+    }
+
+    let final_versions: Vec<String> = versions.into_iter().map(Option::unwrap_or_default).collect();
+    render_muster(store, legatus_cfg, army, statuses, &final_versions, config_path)
+}
+
+async fn resolve_versions_async(store: &Store, army: &Army) -> Vec<String> {
+    let mut cache = feed::load_version_cache(store);
+    let mut versions: Vec<Option<String>> = Vec::with_capacity(army.cohorts.len());
+    let mut missing: Vec<(usize, String)> = Vec::new();
+
+    for (idx, cohort) in army.cohorts.iter().enumerate() {
+        let binary = cohort.binary.as_deref().filter(|b| {
+            cohort.ready
+                && cohort.kind != crate::config::ProviderKind::CustomCli
+                && !b.contains('/')
+                && !b.contains('\\')
+        });
+        let Some(binary) = binary else {
+            versions.push(Some(String::new()));
+            continue;
+        };
+        if let Some(hit) = feed::cached_version(&cache, binary) {
+            versions.push(Some(hit));
+        } else {
+            versions.push(None);
+            missing.push((idx, binary.to_string()));
+        }
+    }
+
+    if !missing.is_empty() {
+        let handles: Vec<_> = missing
+            .into_iter()
+            .map(|(idx, binary)| {
+                tokio::spawn(async move {
+                    let ver = feed::version(&binary).await;
+                    (idx, binary, ver)
+                })
+            })
+            .collect();
+        let mut updated = false;
+        for h in handles {
+            if let Ok((idx, binary, ver)) = h.await {
+                let text = ver.unwrap_or_default();
+                if !text.is_empty()
+                    && feed::record_cached_version(&mut cache, &binary, text.clone())
+                {
+                    updated = true;
+                }
+                versions[idx] = Some(text);
+            }
+        }
+        if updated {
+            feed::save_version_cache(store, &cache);
+        }
+    }
+    versions.into_iter().map(Option::unwrap_or_default).collect()
+}
+
+fn render_muster(
+    store: &Store,
+    legatus_cfg: &LegatusConfig,
+    army: &Army,
+    statuses: &[ProviderStatus],
+    versions: &[String],
+    config: Option<&Path>,
+) -> Result<()> {
+    let pen = Pen::stdout();
+    let cols = columns();
+    let mut out = BufWriter::new(std::io::stdout().lock());
+    let mut show = |spans: Vec<Span<'static>>| {
+        let _ = writeln!(out, "{}", pen.write(&Line::from(spans)));
+    };
+
+    let paths: std::collections::HashMap<&str, &str> = statuses
+        .iter()
+        .map(|p| (p.name.as_str(), p.detail.as_str()))
+        .collect();
     let names = army.cohorts.iter().map(|c| width(&c.name)).max().unwrap_or(0) + 2;
     let ids = army.cohorts.iter().map(|c| width(&c.id)).max().unwrap_or(0) + 2;
     show(vec![Span::styled("Cohorts", theme::bold(theme::TEXT))]);
-    for (cohort, version) in army.cohorts.iter().zip(&versions) {
+    for (cohort, version) in army.cohorts.iter().zip(versions) {
         let (sign, note) = if cohort.ready {
-            let path = paths.get(&cohort.provider).map_or("", String::as_str);
-            (span("● ", cohort_color(Some(cohort))), short_path(path, columns().saturating_sub(names + ids + 16)))
+            let path = paths.get(cohort.provider.as_str()).copied().unwrap_or("");
+            (
+                span("● ", cohort_color(Some(cohort))),
+                short_path(path, cols.saturating_sub(names + ids + 16)),
+            )
         } else {
             (span("○ ", theme::DIM), cohort.missing().to_string())
         };
@@ -191,23 +376,25 @@ pub async fn muster(engine: &OrchestratorEngine, army: &Army, config: Option<&Pa
         ]);
     }
 
-    let count = engine.store.campaign_count()?;
+    let count = store.campaign_count()?;
     let settings = match config.map(Path::to_path_buf).or_else(LegatusConfig::find) {
         Some(path) => short_path(&path.display().to_string(), 80),
         None => "built in. `legatus init` writes a file to change them".into(),
     };
-    let mut records = short_path(&engine.config.storage.database_path, 80);
+    let mut records = short_path(&legatus_cfg.storage.database_path, 80);
     records.push_str(&match count {
         1 => ", 1 campaign".to_string(),
         n => format!(", {n} campaigns"),
     });
-    println!();
+    show(Vec::new());
     show(vec![span("Settings  ", theme::DIM), span(settings, theme::TEXT)]);
     show(vec![span("Records   ", theme::DIM), span(records, theme::TEXT)]);
+    drop(show);
     if !army.cohorts.iter().any(|c| c.ready && c.is_agent()) {
-        println!("\nNo agent CLI was found. Install one first, such as Claude Code or Codex.");
-        println!("To look around before that, try `legatus drill`.");
+        let _ = writeln!(out, "\nNo agent CLI was found. Install one first, such as Claude Code or Codex.");
+        let _ = writeln!(out, "To look around before that, try `legatus drill`.");
     }
+    let _ = out.flush();
     Ok(())
 }
 

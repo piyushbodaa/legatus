@@ -5,14 +5,25 @@
 use super::follow;
 use super::print::{self, Pen};
 use crate::army::Army;
-use crate::models::{CreateBoardRequest, EnlistAgentRequest, PostBoardMessageRequest, SwarmGraph};
+use crate::board::normalize_handle;
+use crate::config::LegatusConfig;
+use crate::error::LegatusError;
+use crate::models::{
+    BoardAgent, BoardAgentState, BoardStatus, CreateBoardRequest, EnlistAgentRequest,
+    PostBoardMessageRequest, SwarmBoard, SwarmEvent, SwarmEventKind, SwarmGraph, UsageStats,
+};
 use crate::orchestrator::OrchestratorEngine;
+use crate::store::Store;
 use crate::tui::theme;
 use anyhow::Result;
+use chrono::Utc;
 use clap::Subcommand;
 use ratatui::text::{Line, Span};
+use serde_json::json;
+use std::io::{BufWriter, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
+use uuid::Uuid;
 
 #[derive(Debug, Subcommand)]
 pub enum BoardCommand {
@@ -107,6 +118,334 @@ pub enum BoardCommand {
     Stop { board_id: String },
     /// Open the interface at a board
     Watch { board_id: String },
+}
+
+/// Whether this board subcommand can execute synchronously against `Store` without
+/// initializing Tokio or provider backends.
+pub fn is_sync(action: &BoardCommand) -> bool {
+    match action {
+        BoardCommand::List { .. }
+        | BoardCommand::Inspect { .. }
+        | BoardCommand::Graph { .. }
+        | BoardCommand::Pause { .. }
+        | BoardCommand::Resume { .. }
+        | BoardCommand::Stop { .. } => true,
+        BoardCommand::Create { message, .. } => {
+            message.as_deref().is_none_or(|m| m.trim().is_empty())
+        }
+        BoardCommand::Enlist { brief, .. } => {
+            brief.as_deref().is_none_or(|b| b.trim().is_empty())
+        }
+        BoardCommand::Post { .. } | BoardCommand::Watch { .. } => false,
+    }
+}
+
+/// Fast synchronous execution for board commands that never wake agents.
+pub fn run_sync(
+    store: &Store,
+    config: &LegatusConfig,
+    action: BoardCommand,
+    folder: Option<String>,
+) -> Result<ExitCode> {
+    match action {
+        BoardCommand::Create {
+            name,
+            department,
+            goal,
+            agents,
+            message: _,
+            worktree,
+            concurrency,
+            max_hops,
+            wait: _,
+            json,
+        } => {
+            if name.trim().is_empty() {
+                return Err(LegatusError::Validation("board `name` cannot be empty".into()).into());
+            }
+            let now = Utc::now();
+            let board = SwarmBoard {
+                id: Uuid::new_v4().to_string(),
+                name: name.trim().to_string(),
+                department: if department.trim().is_empty() {
+                    "EPD".to_string()
+                } else {
+                    department.trim().to_string()
+                },
+                goal: goal.trim().to_string(),
+                working_dir: folder.clone(),
+                status: BoardStatus::Active,
+                max_concurrency: concurrency
+                    .unwrap_or(config.orchestrator.default_mission_concurrency)
+                    .clamp(1, config.orchestrator.max_global_concurrency.max(1)),
+                max_messages: 500,
+                max_hops: max_hops.clamp(1, 64),
+                message_count: 0,
+                usage: UsageStats::default(),
+                created_at: now,
+                updated_at: now,
+            };
+            let specs = roster(agents.as_deref(), folder.as_deref(), worktree);
+            let mut seen = std::collections::HashSet::with_capacity(specs.len());
+            let mut enlisted = Vec::with_capacity(specs.len());
+            let mut batch_events = Vec::with_capacity(1 + specs.len());
+            batch_events.push(
+                SwarmEvent::new(
+                    &board.id,
+                    SwarmEventKind::BoardCreated,
+                    format!(
+                        "Created swarm message board '{}' [{}] (max_hops={}, max_messages={})",
+                        board.name, board.department, board.max_hops, board.max_messages
+                    ),
+                )
+                .with_data(json!({
+                    "board_id": board.id,
+                    "name": board.name,
+                    "department": board.department,
+                    "goal": board.goal,
+                })),
+            );
+            for req in specs {
+                let handle = normalize_handle(&req.handle)?;
+                if !seen.insert(handle.clone()) {
+                    return Err(LegatusError::Validation(format!(
+                        "agent '@{handle}' is already enlisted on board '{}'",
+                        board.name
+                    ))
+                    .into());
+                }
+                let agent = BoardAgent {
+                    id: Uuid::new_v4().to_string(),
+                    board_id: board.id.clone(),
+                    handle,
+                    role: if req.role.trim().is_empty() {
+                        "legionnaire".to_string()
+                    } else {
+                        req.role.trim().to_string()
+                    },
+                    department: req
+                        .department
+                        .filter(|d| !d.trim().is_empty())
+                        .unwrap_or_else(|| board.department.clone()),
+                    route: if req.route.trim().is_empty() {
+                        "cli-legion".to_string()
+                    } else {
+                        req.route.trim().to_string()
+                    },
+                    model_override: req.model_override,
+                    system_prompt: req.system_prompt,
+                    working_dir: req.working_dir.or_else(|| board.working_dir.clone()),
+                    use_worktree: req.use_worktree,
+                    state: BoardAgentState::Waiting,
+                    session_id: None,
+                    last_provider: None,
+                    last_model: None,
+                    last_seen_seq: 0,
+                    messages_sent: 0,
+                    messages_received: 0,
+                    usage: UsageStats::default(),
+                    created_at: now,
+                    last_active_at: None,
+                };
+                batch_events.push(
+                    SwarmEvent::new(
+                        &board.id,
+                        SwarmEventKind::BoardAgentEnlisted,
+                        format!(
+                            "Enlisted @{} ({}) on board '{}' via route '{}'",
+                            agent.handle, agent.role, board.name, agent.route
+                        ),
+                    )
+                    .with_agent(&agent.handle)
+                    .with_data(json!({
+                        "board_id": board.id,
+                        "handle": agent.handle,
+                        "role": agent.role,
+                        "route": agent.route,
+                        "department": agent.department,
+                    })),
+                );
+                enlisted.push(agent);
+            }
+            store.create_board_batch(&board, &enlisted, &batch_events)?;
+            if json {
+                let detail = crate::models::BoardDetail {
+                    board,
+                    agents: enlisted,
+                    messages: Vec::new(),
+                };
+                return print::json(&detail);
+            }
+            println!("{}", board.id);
+        }
+        BoardCommand::List { limit, json } => {
+            if json {
+                return print::json(&store.list_boards(limit, 0)?);
+            }
+            print::campaigns(&store.list_board_campaigns(limit)?);
+        }
+        BoardCommand::Inspect { board_id, json } => {
+            let id = store.resolve_board(&board_id)?;
+            if json {
+                return print::json(&store.get_board_detail(&id)?);
+            }
+            let army = Arc::new(Army::from_config_only(config));
+            return follow::report_sync(store, army, &id, true, true);
+        }
+        BoardCommand::Enlist { board_id, handle, route, role, worktree, brief: _ } => {
+            let id = store.resolve_board(&board_id)?;
+            let board = store.get_board(&id)?;
+            let existing = store.list_board_agents(&id)?;
+            let agent = enlist_sync(
+                store,
+                &board,
+                EnlistAgentRequest {
+                    handle,
+                    role,
+                    department: None,
+                    route,
+                    model_override: None,
+                    system_prompt: None,
+                    working_dir: folder,
+                    use_worktree: worktree.then_some(true),
+                    initial_brief: None,
+                },
+                &existing,
+            )?;
+            println!("{} joined as {}, through {}.", agent.handle, agent.role, agent.route);
+        }
+        BoardCommand::Graph { board, json } => {
+            let board = board.map(|b| store.resolve_board(&b)).transpose()?;
+            let graph = store.build_swarm_graph(board.as_deref())?;
+            if json {
+                return print::json(&graph);
+            }
+            print_graph(&graph);
+        }
+        BoardCommand::Pause { board_id } => {
+            let id = store.resolve_board(&board_id)?;
+            let _ = store.get_board(&id)?;
+            store.update_board_status(&id, BoardStatus::Paused)?;
+            store.insert_event(&SwarmEvent::new(
+                &id,
+                SwarmEventKind::BoardStatusChanged,
+                "Board paused — agents will not wake on new @mentions until resumed",
+            ))?;
+            let board = store.get_board(&id)?;
+            println!("{} is halted.", board.name);
+        }
+        BoardCommand::Resume { board_id } => {
+            let id = store.resolve_board(&board_id)?;
+            let was = store.get_board(&id)?.status;
+            store.update_board_status(&id, BoardStatus::Active)?;
+            if was == BoardStatus::Stopped {
+                for agent in store.list_board_agents(&id)? {
+                    if agent.state == BoardAgentState::Stopped {
+                        store.update_board_agent_state(&id, &agent.handle, BoardAgentState::Waiting)?;
+                        store.insert_event(
+                            &SwarmEvent::new(
+                                &id,
+                                SwarmEventKind::BoardAgentStateChanged,
+                                format!("@{} is waiting", agent.handle),
+                            )
+                            .with_agent(&agent.handle)
+                            .with_data(json!({ "board_id": id, "handle": agent.handle, "state": "waiting" })),
+                        )?;
+                    }
+                }
+            }
+            let board = store.get_board(&id)?;
+            store.insert_event(&SwarmEvent::new(
+                &id,
+                SwarmEventKind::BoardStatusChanged,
+                "Board resumed — agents are listening for @mentions",
+            ))?;
+            println!("{} is ready again.", board.name);
+        }
+        BoardCommand::Stop { board_id } => {
+            let id = store.resolve_board(&board_id)?;
+            let ev = SwarmEvent::new(
+                &id,
+                SwarmEventKind::BoardStatusChanged,
+                "Board stopped and all running CLI agents terminated",
+            );
+            let board = store.stop_board_tx(&id, Some(&ev))?;
+            println!("{} is dismissed.", board.name);
+        }
+        BoardCommand::Post { .. } | BoardCommand::Watch { .. } => {
+            unreachable!("waking board commands run on the async path")
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn enlist_sync(
+    store: &Store,
+    board: &SwarmBoard,
+    req: EnlistAgentRequest,
+    existing: &[BoardAgent],
+) -> Result<BoardAgent> {
+    let handle = normalize_handle(&req.handle)?;
+    if existing.iter().any(|a| a.handle == handle) {
+        return Err(LegatusError::Validation(format!(
+            "agent '@{handle}' is already enlisted on board '{}'",
+            board.name
+        ))
+        .into());
+    }
+    let agent = BoardAgent {
+        id: Uuid::new_v4().to_string(),
+        board_id: board.id.clone(),
+        handle: handle.clone(),
+        role: if req.role.trim().is_empty() {
+            "legionnaire".to_string()
+        } else {
+            req.role.trim().to_string()
+        },
+        department: req
+            .department
+            .filter(|d| !d.trim().is_empty())
+            .unwrap_or_else(|| board.department.clone()),
+        route: if req.route.trim().is_empty() {
+            "cli-legion".to_string()
+        } else {
+            req.route.trim().to_string()
+        },
+        model_override: req.model_override,
+        system_prompt: req.system_prompt,
+        working_dir: req.working_dir.or_else(|| board.working_dir.clone()),
+        use_worktree: req.use_worktree,
+        state: BoardAgentState::Waiting,
+        session_id: None,
+        last_provider: None,
+        last_model: None,
+        last_seen_seq: 0,
+        messages_sent: 0,
+        messages_received: 0,
+        usage: UsageStats::default(),
+        created_at: Utc::now(),
+        last_active_at: None,
+    };
+    store.upsert_board_agent(&agent)?;
+    store.insert_event(
+        &SwarmEvent::new(
+            &board.id,
+            SwarmEventKind::BoardAgentEnlisted,
+            format!(
+                "Enlisted @{} ({}) on board '{}' via route '{}'",
+                agent.handle, agent.role, board.name, agent.route
+            ),
+        )
+        .with_agent(&agent.handle)
+        .with_data(json!({
+            "board_id": board.id,
+            "handle": agent.handle,
+            "role": agent.role,
+            "route": agent.route,
+            "department": agent.department,
+        })),
+    )?;
+    Ok(agent)
 }
 
 pub async fn run(
@@ -238,19 +577,21 @@ fn roster(agents: Option<&str>, folder: Option<&str>, worktree: bool) -> Vec<Enl
 
 fn print_graph(graph: &SwarmGraph) {
     let pen = Pen::stdout();
+    let mut out = BufWriter::new(std::io::stdout().lock());
     let totals = &graph.totals;
-    let quiet = |text: String| println!("{}", pen.write(&Line::from(Span::styled(text, theme::fg(theme::DIM)))));
     let count = |n: u64, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
-    quiet(format!(
+    let summary = format!(
         "{}, {}, {} at work, {}",
         count(totals.total_boards as u64, "board"),
         count(totals.total_agents as u64, "agent"),
         totals.working_agents,
         count(totals.total_messages, "message")
-    ));
+    );
+    let _ = writeln!(out, "{}", pen.write(&Line::from(Span::styled(summary, theme::fg(theme::DIM)))));
     let mut edges: Vec<_> = graph.edges.iter().collect();
     edges.sort_by_key(|e| std::cmp::Reverse(e.weight));
     for edge in edges.iter().take(40) {
-        println!("{:>5}  {} → {}", edge.weight, edge.source, edge.target);
+        let _ = writeln!(out, "{:>5}  {} → {}", edge.weight, edge.source, edge.target);
     }
+    let _ = out.flush();
 }

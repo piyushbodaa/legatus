@@ -18,15 +18,36 @@ impl EventBus {
 
     /// Publish an event to live subscribers and persist durable milestones to SQLite.
     pub fn emit(&self, event: SwarmEvent) {
-        if !event.kind.is_live_only()
-            && let Err(err) = self.store.insert_event(&event)
-        {
-            warn!("failed persisting swarm event {}: {err}", event.id);
+        if event.kind.is_live_only() {
+            if self.tx.receiver_count() > 0 {
+                let _ = self.tx.send(event);
+            }
+            return;
         }
-        let _ = self.tx.send(event);
+        // Persist/buffer before notifying live subscribers so any immediate `list_events`
+        // triggered by a subscriber always sees this event.
+        if self.tx.receiver_count() > 0 {
+            if let Err(err) = self.store.queue_event(event.clone()) {
+                warn!("failed persisting swarm event {}: {err}", event.id);
+            }
+            let _ = self.tx.send(event);
+        } else if let Err(err) = self.store.queue_event(event) {
+            warn!("failed persisting swarm event: {err}");
+        }
+    }
+
+    /// Publish an event that has already been persisted to SQLite in a combined transaction.
+    pub fn emit_live_only(&self, event: SwarmEvent) {
+        if self.tx.receiver_count() > 0 {
+            let _ = self.tx.send(event);
+        }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<SwarmEvent> {
         self.tx.subscribe()
+    }
+
+    pub fn has_subscribers(&self) -> bool {
+        self.tx.receiver_count() > 0
     }
 }

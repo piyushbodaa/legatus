@@ -192,8 +192,12 @@ impl App {
     pub fn new(feed: Feed, folder: PathBuf, order: Option<String>, drill: bool) -> Self {
         let now = Instant::now();
         let army = feed.army.clone();
-        let read = |key: &str| feed.engine.store.preference(key).ok().flatten();
-        let standing_raw = read("standing");
+        let prefs = feed
+            .engine
+            .store
+            .preferences(&["standing", "orders", "motion"])
+            .unwrap_or_default();
+        let standing_raw = prefs.get("standing").cloned();
         let legacy_budget = (!drill)
             .then_some(standing_raw.as_deref())
             .flatten()
@@ -210,8 +214,11 @@ impl App {
                 now,
             )
         });
-        let history = read("orders").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        let motion = read("motion").as_deref() != Some("off");
+        let history = prefs
+            .get("orders")
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        let motion = prefs.get("motion").map(String::as_str) != Some("off");
         let mut editor = Editor::default();
         if let Some(order) = order.or_else(|| drill.then(|| DRILL_ORDER.to_string())) {
             editor.set(order);
@@ -664,8 +671,7 @@ impl App {
                 if agent.state.is_busy()
                     && let Some(before) = old.agents.iter().find(|a| a.id == agent.id && a.live.len() > agent.live.len())
                 {
-                    agent.live = before.live.clone();
-                    agent.flow = before.flow.clone();
+                    agent.restore_live(before.live.clone(), before.flow.clone());
                 }
             }
         }
