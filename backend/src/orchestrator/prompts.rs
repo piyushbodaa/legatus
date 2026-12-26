@@ -118,6 +118,12 @@ pub fn worker_user_prompt(
             "\n## Your Folder\nYou work in a git worktree of your own: {}\nIt already has the changes of the parts you build on. Change files only there, also where a path above leads to the original folder. Your changes are committed for you.\n",
             tree.folder.display()
         ));
+        for place in &tree.elsewhere {
+            prompt.push_str(&format!(
+                "A part you build on was done in another repository. Its changes are not in your folder but in {}.\n",
+                place.display()
+            ));
+        }
         if !tree.conflicts.is_empty() {
             prompt.push_str(&format!(
                 "These branches could not be brought in, because they are in conflict: {}. If you need their changes, merge them and settle the conflicts first.\n",

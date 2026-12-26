@@ -167,9 +167,9 @@ pub struct App {
     /// An order is on its way, or a campaign is being read.
     sending: Option<String>,
     opening: usize,
-    open_seq: u64,
+    pub(super) open_seq: u64,
     reloading: bool,
-    finished_missions: HashSet<String>,
+    pub(super) finished_missions: HashSet<String>,
     early: Vec<(SwarmEvent, Extra)>,
     camp_stale: bool,
     camp_asked: Instant,
@@ -634,18 +634,28 @@ impl App {
                 );
                 return;
             }
-            // It was meant to follow something that did not happen.
-            self.queue.remove(campaign);
-            let shown = self.view != View::Camp && self.campaign.as_ref().is_some_and(|c| c.id == campaign);
-            if shown && self.editor.is_empty() {
-                self.editor.set(order);
-            }
+            // It was meant to follow something that did not happen, so you decide.
+            self.queue.entry(campaign.to_string()).or_default().insert(0, (order, standing));
+            self.give_back(campaign);
         }
         match how {
             SwarmEventKind::MissionCompleted if partly => self.arrived(campaign, title, "partly done"),
             SwarmEventKind::MissionCompleted => self.arrived(campaign, title, "done"),
             SwarmEventKind::MissionFailed => self.arrived(campaign, title, "failed"),
             _ => {}
+        }
+    }
+
+    /// Put orders that did not go out back into the box, all of them. If there is something
+    /// in it, or the campaign is not on screen, they wait.
+    fn give_back(&mut self, campaign: &str) {
+        let shown = self.view != View::Camp && self.campaign.as_ref().is_some_and(|c| c.id == campaign);
+        if !shown || !self.editor.is_empty() {
+            return;
+        }
+        if let Some(waiting) = self.queue.remove(campaign).filter(|q| !q.is_empty()) {
+            let orders: Vec<String> = waiting.into_iter().map(|(order, _)| order).collect();
+            self.editor.set(orders.join("\n\n"));
         }
     }
 
@@ -685,6 +695,9 @@ impl App {
         self.sending = None;
         self.unread.remove(&campaign.id);
         let again = self.view != View::Camp && self.campaign.as_ref().is_some_and(|c| c.id == campaign.id);
+        // One that had ended before is no news.
+        let was_open =
+            self.campaign.as_ref().is_some_and(|old| old.phase.is_open() || old.mission != campaign.mission);
         // What an agent was writing is not stored, so it is carried over only if it is still working.
         if let (true, Some(old)) = (again, self.campaign.take()) {
             for agent in &mut campaign.agents {
@@ -695,7 +708,7 @@ impl App {
                 }
             }
         }
-        let trigger_finished = if again && !campaign.is_board && !campaign.phase.is_open() {
+        let trigger_finished = if again && was_open && !campaign.is_board && !campaign.phase.is_open() {
             let how = match campaign.phase {
                 Phase::Done | Phase::Partial => Some(SwarmEventKind::MissionCompleted),
                 Phase::Failed => Some(SwarmEventKind::MissionFailed),
@@ -727,6 +740,12 @@ impl App {
         self.follow();
         if let Some((cid, mid, title, how, partly)) = trigger_finished {
             self.finished(&cid, &mid, &title, how, partly);
+        }
+        let stuck = self.campaign.as_ref().filter(|c| {
+            !c.is_board && matches!(c.phase, Phase::Partial | Phase::Failed | Phase::Recalled)
+        });
+        if let Some(id) = stuck.map(|c| c.id.clone()) {
+            self.give_back(&id);
         }
     }
 

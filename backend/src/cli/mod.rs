@@ -7,7 +7,7 @@ mod print;
 use crate::army::{Army, Formation, Standing};
 use crate::config::{LegatusConfig, project_of};
 use crate::models::{CreateMissionRequest, MissionStatus, SwarmEvent, SwarmEventKind, Topology};
-use crate::orchestrator::OrchestratorEngine;
+use crate::orchestrator::{OrchestratorEngine, worktree};
 use crate::providers::ProviderRegistry;
 use crate::router::{ModelRouter, ProviderRuntimeStatus};
 use crate::router::circuit_breaker::{CircuitSnapshot, CircuitState};
@@ -383,7 +383,7 @@ fn run_sync_command(cli: Cli) -> Result<ExitCode> {
             let army = Arc::new(Army::from_config_only(&config));
             follow::report_sync(&store, army, &id, is_board, full)
         }
-        Command::Recall { campaign } => recall_on(&store, campaign.as_deref(), &folder),
+        Command::Recall { campaign } => recall_on(&store, &config, campaign.as_deref(), &folder),
         Command::Muster { json: true } => {
             let registry = ProviderRegistry::from_config(&config);
             let statuses = registry.statuses();
@@ -543,7 +543,7 @@ impl Session {
         let open = match cli.command {
             Some(Command::Open { campaign }) => Some(self.find(&campaign)?),
             Some(Command::Ui { board: Some(board), .. } | Command::Board { action: BoardCommand::Watch { board_id: board } }) => {
-                Some((self.engine.store.resolve_board(&board)?, true))
+                Some((board::find_board(&self.engine.store, &board, &self.folder)?, true))
             }
             Some(Command::Drill { order: given }) => {
                 order = given;
@@ -653,14 +653,14 @@ impl Session {
 
             Command::Run { objective, with, critic_route, dynamic_spawn } => {
                 let json = with.json;
-                let mut request = with.request(objective, Topology::Legion, self.named_folder());
+                let mut request = with.request(objective, Topology::Legion, Some(self.folder()));
                 request.critic_route = critic_route;
                 request.allow_dynamic_spawning = dynamic_spawn;
                 follow::mission(&self.engine, self.army(), request, json).await
             }
             Command::Swarm { objective, size, with } => {
                 let json = with.json;
-                let mut request = with.request(objective, Topology::Swarm, self.named_folder());
+                let mut request = with.request(objective, Topology::Swarm, Some(self.folder()));
                 let most = self.engine.config.orchestrator.max_global_concurrency;
                 request.max_concurrency = request.max_concurrency.or(Some(size.min(most)));
                 request.swarm_size = Some(size);
@@ -668,7 +668,7 @@ impl Session {
             }
             Command::Council { objective, rounds, with } => {
                 let json = with.json;
-                let mut request = with.request(objective, Topology::Council, self.named_folder());
+                let mut request = with.request(objective, Topology::Council, Some(self.folder()));
                 request.max_concurrency = request.max_concurrency.or(Some(6));
                 request.council_rounds = Some(rounds);
                 follow::mission(&self.engine, self.army(), request, json).await
@@ -731,6 +731,9 @@ impl Session {
             self.engine.cancel_mission(&campaign.latest)?;
         }
         print::line(format!("Recalled {}.", campaign.title));
+        if !campaign.is_board {
+            say_what_is_left(store, &self.engine.config, &campaign.latest)?;
+        }
         Ok(ExitCode::SUCCESS)
     }
 }
@@ -739,10 +742,7 @@ impl Session {
 fn find_on(store: &Store, id: &str, folder: &Path) -> Result<(String, bool)> {
     if id == "last" {
         let all = store.list_campaigns(usize::MAX)?;
-        let project = project_of(folder);
-        // One that was started without a folder is at home everywhere.
-        let ours = |c: &&CampaignSummary| c.working_dir.as_deref().is_none_or(|f| project_of(Path::new(f)) == project);
-        return match all.iter().find(ours) {
+        return match latest_here(&all, folder) {
             Some(c) => Ok((c.id.clone(), c.is_board)),
             None if all.is_empty() => bail!("there are no campaigns yet"),
             None => bail!("there are no campaigns in this project yet. `legatus campaigns` lists those from elsewhere"),
@@ -760,7 +760,24 @@ fn find_on(store: &Store, id: &str, folder: &Path) -> Result<(String, bool)> {
     }
 }
 
-fn recall_on(store: &Store, id: Option<&str>, folder: &Path) -> Result<ExitCode> {
+/// The latest campaign of the project a folder is in, or else one that has no folder.
+fn latest_here<'a>(all: &'a [CampaignSummary], folder: &Path) -> Option<&'a CampaignSummary> {
+    let project = project_of(folder);
+    let ours = |c: &&CampaignSummary| c.working_dir.as_deref().is_some_and(|f| project_of(Path::new(f)) == project);
+    all.iter().find(ours).or_else(|| all.iter().find(|c| c.working_dir.is_none()))
+}
+
+/// Say where the work is that was done before a campaign was recalled.
+fn say_what_is_left(store: &Store, config: &LegatusConfig, mission: &str) -> Result<()> {
+    let home = worktree::home(&config.storage.database_path);
+    let left = worktree::where_it_is(&home, &store.get_mission(mission)?, &store.list_tasks(mission)?);
+    if !left.is_empty() {
+        print::line(left);
+    }
+    Ok(())
+}
+
+fn recall_on(store: &Store, config: &LegatusConfig, id: Option<&str>, folder: &Path) -> Result<ExitCode> {
     let running = store.running_campaigns()?;
     let campaign = if let Some(id) = id {
         let (resolved, is_board) = find_on(store, id, folder)?;
@@ -806,6 +823,9 @@ fn recall_on(store: &Store, id: Option<&str>, folder: &Path) -> Result<ExitCode>
         )?;
     }
     print::line(format!("Recalled {}.", campaign.title));
+    if !campaign.is_board {
+        say_what_is_left(store, config, &campaign.latest)?;
+    }
     Ok(ExitCode::SUCCESS)
 }
 

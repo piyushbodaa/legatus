@@ -219,14 +219,24 @@ impl ModelRouter {
     /// Whether a route leads to an agent CLI that can be given a worktree. Simulated agents
     /// touch no files, so they need none.
     pub fn needs_folder(&self, route_spec: &str) -> bool {
-        let named: Vec<&str> = match self.routes.get(route_spec) {
-            Some(route) => route.targets.iter().map(String::as_str).collect(),
-            None => route_spec.split(['>', ',']).map(str::trim).collect(),
-        };
-        named.into_iter().filter_map(|name| self.registry.get(name)).any(|entry| {
+        self.named_by(route_spec).into_iter().filter_map(|name| self.registry.get(name)).any(|entry| {
             let kind = entry.backend.kind();
             entry.config.enabled && kind.is_cli() && kind.works_apart()
         })
+    }
+
+    /// Whether the settings ask for a worktree for whoever comes first on a route. Asking
+    /// must not count as a turn.
+    pub fn wants_worktree(&self, route_spec: &str) -> bool {
+        let mut named = self.named_by(route_spec).into_iter().filter_map(|name| self.registry.get(name));
+        named.find(|e| e.config.enabled && e.backend.check_ready().0).is_some_and(|e| e.config.use_worktree)
+    }
+
+    fn named_by<'a>(&'a self, route_spec: &'a str) -> Vec<&'a str> {
+        match self.routes.get(route_spec) {
+            Some(route) => route.targets.iter().map(String::as_str).collect(),
+            None => route_spec.split(['>', ',']).map(str::trim).collect(),
+        }
     }
 
     fn order_candidates(

@@ -5,7 +5,7 @@ use crate::models::{
 };
 use crate::orchestrator::dag::{self, DagRunContext};
 use crate::orchestrator::prompts;
-use crate::orchestrator::worktree::{self, Gathered};
+use crate::orchestrator::worktree;
 use crate::providers::BackendRequest;
 use chrono::Utc;
 use serde_json::json;
@@ -230,8 +230,7 @@ pub async fn synthesize_mission(
         return Err(LegatusError::Cancelled("recalled".into()));
     }
     let (home, order, parts) = (ctx.trees.clone(), mission.clone(), completed_tasks.to_vec());
-    let Gathered { tree, note } =
-        dag::in_the_background(move || worktree::gather(&home, &order, &parts)).await?;
+    let note = dag::in_the_background(move || Ok(worktree::gather(&home, &order, &parts))).await?;
     // Nobody should be paid to report that nothing was done, and it has not been done well.
     let done = |t: &TaskNode| t.status == TaskStatus::Completed;
     if !completed_tasks.iter().any(done) {
@@ -259,15 +258,20 @@ pub async fn synthesize_mission(
         .blackboard
         .render_context(&mission.id, "commander", 8000)
         .unwrap_or_default();
-    let folder = tree.as_ref().map(|t| t.folder.display().to_string());
+    let mut prompt = prompts::synthesizer_user_prompt(&mission.objective, completed_tasks, &bb_ctx);
+    if !note.is_empty() {
+        prompt.push_str(&format!(
+            "\n{note}\n\nThe files in your folder do not have these changes. Look at them with `git diff HEAD...<branch>` if you need to. This section is added to your report, so do not repeat it.\n"
+        ));
+    }
 
     let synth_req = BackendRequest {
         agent_name: "commander:synthesizer".to_string(),
         phase: "synthesize".to_string(),
         system_prompt: Some(prompts::synthesizer_system_prompt()),
-        prompt: prompts::synthesizer_user_prompt(&mission.objective, completed_tasks, &bb_ctx),
+        prompt,
         model_override: None,
-        working_dir: folder.or_else(|| mission.working_dir.clone()),
+        working_dir: mission.working_dir.clone(),
         use_worktree: Some(false),
         in_worktree: false,
         resume_session_id: None,
@@ -295,12 +299,6 @@ pub async fn synthesize_mission(
             ctx.timeout_secs,
         )
         .await;
-    if let Some(tree) = tree {
-        let _ = dag::in_the_background(move || {
-            tree.close();
-            Ok(())
-        }).await;
-    }
     let synth_resp = match synth_resp {
         Ok(answer) => answer,
         // The report is missing, but the work is not.

@@ -162,7 +162,7 @@ Legatus runs each CLI in the mode its makers offer for scripts, and reads the ev
 | `hermes` | `hermes chat --query-file - --oneshot --format stream-json` | `--resume` | `--worktree` |
 | `opencode` | `opencode run --format json` | `--session` | `--worktree` |
 
-Legatus makes the worktrees itself, in a folder `worktrees` next to its records, each on a branch such as `legatus/1a2b3c4d-server`. A part starts from your last commit and the changes of the parts it depends on, and what an agent changed is committed for it. When all is done, one branch such as `legatus/1a2b3c4d` has everything, and the report says how to merge it. In a wedge or a circle each agent keeps its own branch, and you choose. Worktrees stay until you remove them with `git worktree remove`. Agents in open order use the worktrees of their own CLI.
+Legatus makes the worktrees itself, in a folder `worktrees` next to its records, each on a branch such as `legatus/1a2b3c4d-server`. A part starts from your last commit and the changes of the parts it depends on, and what an agent changed is committed for it. When all is done, one branch such as `legatus/1a2b3c4d` has everything, and the report says how to merge it. In a wedge or a circle each agent keeps its own branch, and you choose. If an agent makes a repository of its own in there, its files are committed like all others, and its history is kept next to the worktree. Worktrees stay until you remove them with `git worktree remove`. Agents in open order use the worktrees of their own CLI.
 
 With worktrees on, a cohort that has none can plan and review, but does not do any of the work.
 

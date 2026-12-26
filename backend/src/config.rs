@@ -126,7 +126,15 @@ impl LegatusConfig {
             Some(p) => (Self::read_file(p)?, false),
             // The project's own file first, then the one for every folder.
             None => match Self::find_with_origin(folder) {
-                Some((p, is_local)) => (Self::read_file(&p)?, is_local),
+                Some((p, is_local)) => {
+                    let mut cfg = Self::read_file(&p)?;
+                    // The same records from every folder of the project.
+                    let records = Path::new(&cfg.storage.database_path);
+                    if is_local && records.is_relative() && records != Path::new(":memory:") {
+                        cfg.storage.database_path = p.with_file_name("").join(records).display().to_string();
+                    }
+                    (cfg, is_local)
+                }
                 None => (Self::default(), false),
             },
         };

@@ -3,7 +3,7 @@ use crate::error::{LegatusError, Result};
 use crate::events::EventBus;
 use crate::models::{
     AgentMessage, AgentRun, CriticVerdict, Mission, SwarmEvent, SwarmEventKind, TaskNode,
-    TaskNodeSpec, TaskStatus, UsageStats,
+    TaskNodeSpec, TaskStatus, Topology, UsageStats,
 };
 use crate::orchestrator::prompts;
 use crate::orchestrator::worktree::{self, Tree};
@@ -513,20 +513,34 @@ fn failed_review(ctx: &DagRunContext, mut task: TaskNode, status: TaskStatus, re
 
 /// Give a task a worktree of its own, if it is meant to have one.
 async fn own_tree(mission: &Mission, task: &TaskNode, ctx: &DagRunContext) -> Result<Option<Tree>> {
-    if !task.use_worktree.or(ctx.default_use_worktree).unwrap_or(false) || !ctx.router.needs_folder(&task.route) {
+    let route = if task.route.trim().is_empty() { &mission.worker_route } else { &task.route };
+    let wanted = task.use_worktree.or(ctx.default_use_worktree);
+    if !wanted.unwrap_or_else(|| ctx.router.wants_worktree(route)) || !ctx.router.needs_folder(route) {
         return Ok(None);
     }
-    let mut builds_on: Vec<String> =
-        task.depends_on.iter().map(|key| worktree::task_branch(&mission.id, key)).collect();
-    if builds_on.is_empty() {
-        // An order goes on from what the ones before it in the campaign have changed.
+    // In a circle everybody reads what the others say, but goes on with their own work.
+    let seat = |key: &str| key.split_once('_').map(|(_, seat)| seat.to_string());
+    let own = |key: &&String| mission.topology != Topology::Council || seat(key) == seat(&task.key);
+    let builds_on: Vec<String> =
+        task.depends_on.iter().filter(own).map(|key| worktree::task_branch(&mission.id, key)).collect();
+    // An order goes on from what the ones before it in the campaign have changed.
+    let mut earlier = Vec::new();
+    if task.depends_on.is_empty() {
         let campaign = ctx.store.campaign_missions(crate::store::campaign_of(mission))?;
-        let earlier = campaign.iter().take_while(|m| m.id != mission.id);
-        builds_on = earlier.map(|m| worktree::mission_branch(&m.id)).collect();
+        for before in campaign.into_iter().take_while(|m| m.id != mission.id) {
+            let tasks = ctx.store.list_tasks(&before.id)?;
+            earlier.push((before, tasks));
+        }
     }
     let folder = worktree::folder_of(mission, Some(task))?;
     let (home, branch) = (ctx.trees.clone(), worktree::task_branch(&mission.id, &task.key));
-    in_the_background(move || worktree::open(&home, branch, &folder, &builds_on)).await.map(Some)
+    in_the_background(move || {
+        let mut builds_on = builds_on;
+        builds_on.extend(worktree::earlier_work(&folder, &earlier));
+        worktree::open(&home, branch, &folder, &builds_on)
+    })
+    .await
+    .map(Some)
 }
 
 /// Git takes its time, and must not hold up everybody else.

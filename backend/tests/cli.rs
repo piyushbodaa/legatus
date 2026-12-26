@@ -254,7 +254,8 @@ fn with_agent(dir: &TempDir, script: &str, args: &[&str]) -> Output {
     std::fs::write(&agent, script).unwrap();
     std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
     let settings = format!("[providers.claude-cli]\nkind = \"claude_cli\"\nbinary = {agent:?}\n");
-    std::fs::write(dir.path().join("agent.toml"), settings).unwrap();
+    let more = std::fs::read_to_string(dir.path().join("more.toml")).unwrap_or_default();
+    std::fs::write(dir.path().join("agent.toml"), settings + &more).unwrap();
     Command::new(env!("CARGO_BIN_EXE_legatus"))
         .current_dir(dir)
         .args(["--db", "records.db", "--config", "agent.toml", "-C", "repo"])
@@ -306,6 +307,10 @@ esac
     let plan = dir.path().join("plan.json");
     let result = json_output(with_agent(&dir, script, &["march", plan.to_str().unwrap(), "--worktrees", "--json"]), true);
     assert_eq!(result["mission"]["status"], "completed", "{result:#}");
+    // Worktrees that the settings ask for are the same ones.
+    std::fs::write(dir.path().join("more.toml"), "use_worktree = true\n").unwrap();
+    let by_settings = json_output(with_agent(&dir, script, &["march", plan.to_str().unwrap(), "--json"]), true);
+    assert_eq!(by_settings["mission"]["status"], "completed", "{by_settings:#}");
     let id = result["mission"]["id"].as_str().unwrap();
     let branch = format!("legatus/{}", &id[..8]);
     let report = result["mission"]["final_output"].as_str().unwrap();
@@ -391,4 +396,71 @@ fn a_board_takes_the_names_that_muster_shows_and_no_others() {
     assert!(String::from_utf8_lossy(&wrong.stderr).contains("there is no cohort nobody. There are: "), "{wrong:?}");
     let failing = ["board", "create", "Team", "--agents", "ada:alpha", "--message", "@ada [MOCK_FAIL_ALWAYS]"];
     assert_eq!(cli(&dir, &failing).status.code(), Some(1), "nobody answered");
+}
+
+#[test]
+fn boards_and_records_belong_to_a_project_too() {
+    let dir = tempfile::tempdir().unwrap();
+    for project in ["one", "two", "three"] {
+        std::fs::create_dir_all(dir.path().join(project).join(".git")).unwrap();
+    }
+    let board = |project: &str| {
+        let made = cli(&dir, &["-C", project, "board", "create", project, "--agents", "ada:alpha"]);
+        String::from_utf8(made.stdout).unwrap().trim().to_string()
+    };
+    let one = board("one");
+    let two = board("two");
+    let stopped = cli(&dir, &["-C", "one", "board", "stop", "last"]);
+    assert!(String::from_utf8_lossy(&stopped.stdout).contains("one is dismissed"), "{stopped:?}");
+    let status = |id: &str| json_output(cli(&dir, &["board", "inspect", id, "--json"]), true)["board"]["status"].clone();
+    assert_eq!((status(&one), status(&two)), (json!("stopped"), json!("active")));
+    assert!(!cli(&dir, &["-C", "three", "board", "stop", "last"]).status.success());
+
+    // Made without -C, it belongs to where you are.
+    let here = json_output(cli(&dir, &["board", "create", "Here", "--json"]), true);
+    let folder = std::path::Path::new(here["board"]["working_dir"].as_str().unwrap());
+    assert_eq!(folder.canonicalize().unwrap(), dir.path().canonicalize().unwrap());
+
+    // Records named in a project's settings are the same from everywhere in it.
+    let project = dir.path().join("three");
+    std::fs::create_dir(project.join("src")).unwrap();
+    std::fs::write(project.join("legatus.toml"), "[storage]\ndatabase_path = \"mine.db\"\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_legatus"))
+        .current_dir(project.join("src"))
+        .env_remove("LEGATUS_DB_PATH")
+        .args(["campaigns", "--json"])
+        .output()
+        .unwrap();
+    json_output(output, true);
+    assert!(project.join("mine.db").exists() && !project.join("src/mine.db").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn everybody_in_a_circle_goes_on_with_their_own_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "--quiet"]);
+    git(&repo, &["commit", "--quiet", "--allow-empty", "-m", "start"]);
+    let script = r#"#!/bin/sh
+said=$(cat)
+case "$said" in *"Your Folder"*) echo "$PWD" >> work.txt ;; esac
+printf '{"type":"result","subtype":"success","session_id":"s","result":"done","usage":{"input_tokens":1,"output_tokens":1}}\n'
+"#;
+    let result = json_output(
+        with_agent(&dir, script, &["order", "Write it", "-f", "circle", "--with", "claude", "--worktrees", "--json"]),
+        true,
+    );
+    let last: Vec<_> = result["tasks"].as_array().unwrap().iter().filter(|t| t["key"].as_str().unwrap().starts_with("r2_")).collect();
+    assert!(last.len() > 1, "{result:#}");
+    for task in last {
+        let folder = task["working_dir"].as_str().unwrap();
+        let lines = std::fs::read_to_string(std::path::Path::new(folder).join("work.txt")).unwrap();
+        let seat = task["key"].as_str().unwrap().trim_start_matches("r2_");
+        assert_eq!(lines.lines().count(), 2, "{lines}");
+        assert!(lines.lines().all(|l| l.contains(seat)), "{seat}: {lines}");
+    }
+    let report = result["mission"]["final_output"].as_str().unwrap();
+    assert!(report.contains("-r2_") && !report.contains("-r1_"), "{report}");
 }
