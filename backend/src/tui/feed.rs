@@ -444,14 +444,14 @@ fn binary_fingerprint(binary: &str) -> Option<(String, u64, i64, u32)> {
         return None;
     }
     let path = Path::new(&detail);
-    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let meta = std::fs::metadata(&canonical).ok()?;
+    // Not where a link leads: mise, volta and others link every program to the same launcher.
+    let meta = std::fs::metadata(path).ok()?;
     let mtime = meta.modified().ok()?;
     let (sec, nsec) = match mtime.duration_since(UNIX_EPOCH) {
         Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
         Err(e) => (-(e.duration().as_secs() as i64), e.duration().subsec_nanos()),
     };
-    Some((canonical.display().to_string(), meta.len(), sec, nsec))
+    Some((detail.clone(), meta.len(), sec, nsec))
 }
 
 pub fn load_version_cache(store: &Store) -> HashMap<String, CachedVersion> {
@@ -572,5 +572,24 @@ mod tests {
         ] {
             read(&uncapped).expect(&uncapped);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn programs_behind_one_launcher_keep_their_own_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = dir.path().join("mise");
+        std::fs::write(&launcher, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&launcher, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let [claude, codex] = ["claude", "codex"].map(|name| {
+            let link = dir.path().join(name);
+            std::os::unix::fs::symlink(&launcher, &link).unwrap();
+            link.display().to_string()
+        });
+        let mut cache = HashMap::new();
+        assert!(record_cached_version(&mut cache, &claude, "1.1.1".into()));
+        assert!(record_cached_version(&mut cache, &codex, "2.2.2".into()));
+        assert_eq!(cached_version(&cache, &claude).as_deref(), Some("1.1.1"));
+        assert_eq!(cached_version(&cache, &codex).as_deref(), Some("2.2.2"));
     }
 }

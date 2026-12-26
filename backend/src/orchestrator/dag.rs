@@ -130,6 +130,36 @@ pub fn node(mission: &Mission, mut spec: TaskNodeSpec) -> TaskNode {
     TaskNode::from_spec(&mission.id, spec)
 }
 
+/// Write down what tasks have finished with, in one transaction, and tell whoever is watching.
+fn record_finished(mission: &Mission, finished: &[TaskOutcome], ctx: &DagRunContext) -> Result<()> {
+    let with_record = || finished.iter().filter_map(|o| Some((&o.task, o.pending_persist.as_ref()?)));
+    let items: Vec<TaskFinishBatchItem<'_>> = with_record()
+        .map(|(task, p)| TaskFinishBatchItem {
+            task,
+            run: p.run.as_ref(),
+            usage: p.usage.as_ref(),
+            bb_directives: &p.bb_directives,
+            messages: &p.messages,
+            events: &p.events,
+        })
+        .collect();
+    if items.is_empty() {
+        return Ok(());
+    }
+    let written = ctx.store.record_tasks_finish_batch(&mission.id, &items)?;
+    if ctx.events.has_subscribers() {
+        for ((_, p), entries) in with_record().zip(&written) {
+            for entry in entries {
+                ctx.events.emit_live_only(Blackboard::build_blackboard_event(&mission.id, entry));
+            }
+            for event in &p.events {
+                ctx.events.emit_live_only(event.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Executes a mission's DAG concurrently with bounded parallelism, dependency context injection,
 /// live CLI/model streaming telemetry, critic verification loops, and dynamic sub-task spawning.
 pub async fn execute_dag(
@@ -189,25 +219,15 @@ pub async fn execute_dag(
     loop {
         if ctx.cancel.is_cancelled() {
             // Give sibling tasks sharing `ctx.cancel` a brief window to stop their CLIs gracefully.
+            let mut finished: Vec<TaskOutcome> = Vec::new();
             let _ = tokio::time::timeout(std::time::Duration::from_millis(500), async {
                 while let Some(res) = join_set.join_next().await {
-                    if let Ok(outcome) = res {
-                        if let Some(p) = &outcome.pending_persist {
-                            let _ = ctx.store.record_task_finish(
-                                &mission.id,
-                                &outcome.task,
-                                p.run.as_ref(),
-                                p.usage.as_ref(),
-                                &p.bb_directives,
-                                &p.messages,
-                                &p.events,
-                            );
-                        }
-                        tasks.insert(outcome.task.key.clone(), outcome.task);
-                    }
+                    finished.extend(res.ok());
                 }
             })
             .await;
+            let _ = record_finished(mission, &finished, &ctx);
+            tasks.extend(finished.into_iter().map(|o| (o.task.key.clone(), o.task)));
             join_set.abort_all();
             let mut cancelled_batch = Vec::new();
             for task in tasks.values_mut() {
@@ -328,60 +348,20 @@ pub async fn execute_dag(
         // the entire ready wave commits to SQLite in ONE single transaction.
         if let Some(first_joined) = join_set.join_next().await {
             let mut completed_batch: Vec<TaskOutcome> = Vec::new();
-            match first_joined {
-                Ok(outcome) => completed_batch.push(outcome),
-                Err(join_err) => {
-                    return Err(LegatusError::Internal(format!(
-                        "worker task panicked: {join_err}"
-                    )));
-                }
-            }
-            while let Some(more) = join_set.try_join_next() {
-                match more {
+            let mut panicked = None;
+            let mut next = Some(first_joined);
+            while let Some(joined) = next {
+                match joined {
                     Ok(outcome) => completed_batch.push(outcome),
-                    Err(join_err) => {
-                        return Err(LegatusError::Internal(format!(
-                            "worker task panicked: {join_err}"
-                        )));
-                    }
+                    Err(join_err) => panicked = Some(join_err),
                 }
+                next = join_set.try_join_next();
             }
 
-            // Commit all deferred task finish payloads in ONE SQLite transaction.
-            let persist_items: Vec<TaskFinishBatchItem<'_>> = completed_batch
-                .iter()
-                .filter_map(|o| {
-                    o.pending_persist.as_ref().map(|p| TaskFinishBatchItem {
-                        task: &o.task,
-                        run: p.run.as_ref(),
-                        usage: p.usage.as_ref(),
-                        bb_directives: &p.bb_directives,
-                        messages: &p.messages,
-                        events: &p.events,
-                    })
-                })
-                .collect();
-            if !persist_items.is_empty() {
-                let bb_batches = ctx
-                    .store
-                    .record_tasks_finish_batch(&mission.id, &persist_items)?;
-                if ctx.events.has_subscribers() {
-                    let mut bb_iter = bb_batches.into_iter();
-                    for outcome in &completed_batch {
-                        if let Some(p) = &outcome.pending_persist {
-                            if let Some(entries) = bb_iter.next() {
-                                for entry in &entries {
-                                    ctx.events.emit_live_only(
-                                        Blackboard::build_blackboard_event(&mission.id, entry),
-                                    );
-                                }
-                            }
-                            for ev in &p.events {
-                                ctx.events.emit_live_only(ev.clone());
-                            }
-                        }
-                    }
-                }
+            record_finished(mission, &completed_batch, &ctx)?;
+            // Said only now, so that the work of the others is kept.
+            if let Some(join_err) = panicked {
+                return Err(LegatusError::Internal(format!("worker task panicked: {join_err}")));
             }
 
             let mut spawned_nodes = Vec::new();

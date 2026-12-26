@@ -181,7 +181,6 @@ struct Follower {
     quiet: bool,
     pen: Pen,
     out_pen: Pen,
-    cols: usize,
     started: Instant,
     last_status: Instant,
     printed: usize,
@@ -198,7 +197,6 @@ impl Follower {
             quiet,
             pen: Pen::stderr(),
             out_pen: Pen::stdout(),
-            cols: print::columns(),
             started: now,
             last_status: now - Duration::from_secs(1),
             printed: 0,
@@ -273,7 +271,8 @@ impl Follower {
         }
         print::clear_status();
         let out_pen = self.out_pen;
-        let cols = self.cols;
+        // Asked each time, because the window can change its size.
+        let cols = print::columns();
         let mut stderr = BufWriter::new(std::io::stderr().lock());
         let mut wrote_stderr = false;
         for entry in self.printed..campaign.log.len() {
@@ -343,7 +342,7 @@ impl Follower {
                 format!("{} ", motion::tent(clock.as_secs_f32(), 0)),
                 theme::fg(theme::RED),
             ),
-            Span::raw(fit(&doing, self.cols.saturating_sub(12))),
+            Span::raw(fit(&doing, print::columns().saturating_sub(12))),
             Span::styled(format!("  {time}"), theme::fg(theme::DIM)),
         ]);
         eprint!("\r\x1b[2K{}", self.pen.write(&line));

@@ -23,6 +23,8 @@ const SCHEMA_VERSION: i32 = 4;
 /// Flush buffered non-milestone telemetry events once this many accumulate or this much time passes.
 const EVENT_BATCH_LIMIT: usize = 64;
 const EVENT_FLUSH_INTERVAL: Duration = Duration::from_millis(25);
+/// How long to wait after a write that failed.
+const EVENT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// One completed or failed task's persistence payload for [`Store::record_tasks_finish_batch`].
 pub struct TaskFinishBatchItem<'a> {
@@ -140,6 +142,56 @@ impl CampaignList {
 struct PendingEvents {
     events: Vec<SwarmEvent>,
     oldest: Option<Instant>,
+}
+
+/// Events taken off the queue to be written. Unless [`Drained::written`] says that they were,
+/// they go back to the front of the queue, so a write that fails loses nothing.
+struct Drained<'a> {
+    inner: &'a Arc<StoreInner>,
+    events: Vec<SwarmEvent>,
+}
+
+impl Drained<'_> {
+    fn written(mut self) {
+        self.events.clear();
+    }
+}
+
+impl std::ops::Deref for Drained<'_> {
+    type Target = [SwarmEvent];
+
+    fn deref(&self) -> &[SwarmEvent] {
+        &self.events
+    }
+}
+
+impl Drop for Drained<'_> {
+    fn drop(&mut self) {
+        if self.events.is_empty() {
+            return;
+        }
+        let mut queue = self.inner.pending.lock();
+        self.events.append(&mut queue.events);
+        queue.events = std::mem::take(&mut self.events);
+        queue.oldest.get_or_insert_with(Instant::now);
+        drop(queue);
+        flush_after(self.inner, EVENT_RETRY_INTERVAL);
+    }
+}
+
+/// Write what is in the queue a little later, also when no other event follows. Without a
+/// runtime the process is a short one, and writes them when it closes the store.
+fn flush_after(inner: &Arc<StoreInner>, wait: Duration) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+    let inner = Arc::downgrade(inner);
+    runtime.spawn(async move {
+        tokio::time::sleep(wait).await;
+        if let Some(inner) = inner.upgrade()
+            && let Err(error) = (Store { inner }).flush_events()
+        {
+            tracing::warn!("events are still waiting to be written: {error}");
+        }
+    });
 }
 
 struct StoreInner {
@@ -656,10 +708,10 @@ impl Store {
         }
     }
 
-    fn drain_pending(&self) -> Vec<SwarmEvent> {
+    fn drain_pending(&self) -> Drained<'_> {
         let mut guard = self.inner.pending.lock();
         guard.oldest = None;
-        std::mem::take(&mut guard.events)
+        Drained { inner: &self.inner, events: std::mem::take(&mut guard.events) }
     }
 
     /// Flush any buffered telemetry events to SQLite in one transaction.
@@ -668,6 +720,7 @@ impl Store {
         let batch = self.drain_pending();
         if !batch.is_empty() {
             write_events_tx(&mut conn, &batch)?;
+            batch.written();
         }
         Ok(())
     }
@@ -675,10 +728,12 @@ impl Store {
     /// Queue an event for group-commit persistence. Durable milestones and full batches
     /// commit immediately in one SQLite transaction.
     pub fn queue_event(&self, event: SwarmEvent) -> Result<()> {
+        let first;
         let should_flush = {
             let mut guard = self.inner.pending.lock();
             let now = Instant::now();
-            if guard.oldest.is_none() {
+            first = guard.oldest.is_none();
+            if first {
                 guard.oldest = Some(now);
             }
             let milestone = event.kind.flushes_event_buffer();
@@ -691,6 +746,8 @@ impl Store {
         };
         if should_flush {
             self.flush_events()?;
+        } else if first {
+            flush_after(&self.inner, EVENT_FLUSH_INTERVAL);
         }
         Ok(())
     }
@@ -743,8 +800,8 @@ impl Store {
                      ORDER BY COALESCE(completed_at, started_at, created_at) DESC"
                 ))?;
                 let mut rows = root_stmt.query([])?;
-                let mut seen: HashSet<String> = HashSet::with_capacity(limit);
-                let mut roots: Vec<String> = Vec::with_capacity(limit);
+                let mut seen: HashSet<String> = HashSet::new();
+                let mut roots: Vec<String> = Vec::new();
                 while let Some(row) = rows.next()? {
                     if let Some(cutoff) = board_cutoff {
                         let upd_str: String = row.get(1)?;
@@ -1148,13 +1205,14 @@ impl Store {
         for (t, (deps, created, started, completed)) in tasks.iter().zip(&encoded_tasks) {
             upsert_task_on(&tx, t, deps, created, started.as_deref(), completed.as_deref())?;
         }
-        for ev in &pending {
+        for ev in pending.iter() {
             insert_event_on(&tx, ev)?;
         }
         for ev in events {
             insert_event_on(&tx, ev)?;
         }
         tx.commit()?;
+        pending.written();
         Ok(())
     }
 
@@ -1250,7 +1308,7 @@ impl Store {
             )?;
         }
 
-        for ev in &pending {
+        for ev in pending.iter() {
             insert_event_on(&tx, ev)?;
         }
         for entry in &bb_entries {
@@ -1262,6 +1320,7 @@ impl Store {
         }
 
         tx.commit()?;
+        pending.written();
         if !bb_directives.is_empty() || !messages.is_empty() {
             self.note_messages(messages);
             self.bump_blackboard_gen();
@@ -1323,7 +1382,7 @@ impl Store {
         if has_usage {
             add_mission_usage_on(&tx, mission_id, &total_usage)?;
         }
-        for ev in &pending {
+        for ev in pending.iter() {
             insert_event_on(&tx, ev)?;
         }
 
@@ -1382,6 +1441,7 @@ impl Store {
         }
 
         tx.commit()?;
+        pending.written();
         if any_bb_or_msg {
             for item in batch {
                 self.note_messages(item.messages);
@@ -1502,11 +1562,12 @@ impl Store {
             insert_event_on(&conn, event)
         } else {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            for ev in &pending {
+            for ev in pending.iter() {
                 insert_event_on(&tx, ev)?;
             }
             insert_event_on(&tx, event)?;
             tx.commit()?;
+            pending.written();
             Ok(())
         }
     }
@@ -1516,6 +1577,7 @@ impl Store {
         let pending = self.drain_pending();
         if !pending.is_empty() {
             write_events_tx(&mut conn, &pending)?;
+            pending.written();
         }
         list_events_on(&conn, mission_id, limit, false)
     }
@@ -1527,6 +1589,7 @@ impl Store {
         let pending = self.drain_pending();
         if !pending.is_empty() {
             write_events_tx(&mut conn, &pending)?;
+            pending.written();
         }
         list_events_on(&conn, mission_id, limit, true)
     }
@@ -1543,6 +1606,7 @@ impl Store {
         let pending = self.drain_pending();
         if !pending.is_empty() {
             write_events_tx(&mut conn, &pending)?;
+            pending.written();
         }
         let missions: Vec<Mission> = {
             let mut stmt = conn.prepare_cached(&format!(
@@ -1571,6 +1635,7 @@ impl Store {
         let pending = self.drain_pending();
         if !pending.is_empty() {
             write_events_tx(&mut conn, &pending)?;
+            pending.written();
         }
         let board = get_board_on(&conn, board_id)?;
         let agents = list_board_agents_on(&conn, board_id)?;
@@ -1656,13 +1721,14 @@ impl Store {
         for (a, (created, active)) in agents.iter().zip(&agent_times) {
             upsert_board_agent_on(&tx, a, created, active.as_deref())?;
         }
-        for ev in &pending {
+        for ev in pending.iter() {
             insert_event_on(&tx, ev)?;
         }
         for ev in events {
             insert_event_on(&tx, ev)?;
         }
         tx.commit()?;
+        pending.written();
         Ok(())
     }
 
@@ -1732,7 +1798,7 @@ impl Store {
             )?;
             stmt.execute(params![now, board_id])?;
         }
-        for ev in &pending {
+        for ev in pending.iter() {
             insert_event_on(&tx, ev)?;
         }
         if let Some(ev) = event {
@@ -1740,6 +1806,7 @@ impl Store {
         }
         let board = get_board_on(&tx, board_id)?;
         tx.commit()?;
+        pending.written();
         Ok(board)
     }
 
@@ -1987,6 +2054,7 @@ impl Store {
             &pending,
         )?;
         tx.commit()?;
+        pending.written();
         Ok(res)
     }
 
@@ -2036,12 +2104,13 @@ impl Store {
                 &pending,
             )?)
         } else {
-            for ev in &pending {
+            for ev in pending.iter() {
                 insert_event_on(&tx, ev)?;
             }
             None
         };
         tx.commit()?;
+        pending.written();
         Ok(posted)
     }
 
@@ -3827,5 +3896,45 @@ mod tests {
         let listed = reopened.list_events("m1", 10).unwrap();
         let msgs: Vec<&str> = listed.iter().map(|e| e.message.as_str()).collect();
         assert_eq!(msgs, vec!["first", "second", "third"]);
+    }
+
+    fn waiting(store: &Store) -> usize {
+        store.inner.pending.lock().events.len()
+    }
+
+    #[test]
+    fn a_write_that_fails_keeps_the_events_that_were_waiting() {
+        let store = Store::open(":memory:").unwrap();
+        for text in ["first", "second"] {
+            store.queue_event(SwarmEvent::new("m1", SwarmEventKind::AgentLog, text)).unwrap();
+        }
+        let waited = waiting(&store);
+        assert!(waited > 0);
+        let nobody = SwarmEvent::new("nowhere", SwarmEventKind::BoardStatusChanged, "stopped");
+        assert!(store.stop_board_tx("nowhere", Some(&nobody)).is_err());
+        assert_eq!(waiting(&store), waited);
+        let told: Vec<String> = store.list_events("m1", 10).unwrap().into_iter().map(|e| e.message).collect();
+        assert_eq!(told, ["first", "second"]);
+        assert_eq!(waiting(&store), 0);
+    }
+
+    #[tokio::test]
+    async fn the_last_event_is_written_without_another_one_after_it() {
+        let store = Store::open(":memory:").unwrap();
+        store.queue_event(SwarmEvent::new("m1", SwarmEventKind::AgentToolUse, "make test")).unwrap();
+        for _ in 0..100 {
+            if waiting(&store) == 0 {
+                return;
+            }
+            tokio::time::sleep(EVENT_FLUSH_INTERVAL).await;
+        }
+        panic!("it is still only in memory");
+    }
+
+    #[test]
+    fn any_limit_will_do() {
+        let store = Store::open(":memory:").unwrap();
+        assert!(store.list_campaigns(usize::MAX).unwrap().is_empty());
+        assert!(store.list_campaigns(u32::MAX as usize).unwrap().is_empty());
     }
 }

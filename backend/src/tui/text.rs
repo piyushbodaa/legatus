@@ -57,7 +57,8 @@ pub fn plain(text: &str) -> String {
 }
 
 pub(crate) fn plain_cow(text: &str) -> Cow<'_, str> {
-    if text.bytes().all(|b| b == b'\n' || (b >= 0x20 && b != 0x7f)) {
+    // Beyond ASCII there are more of them: U+009B alone starts an escape code.
+    if !text.chars().any(|c| c.is_control() && c != '\n') {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
@@ -200,6 +201,9 @@ pub fn wrap(spans: Vec<Span<'static>>, max: usize, hang: Vec<Span<'static>>) -> 
                         word.push((piece, style));
                         word_width = piece.len();
                         place(&mut lines, &mut word, &mut word_width, &mut used, &mut empty, true);
+                    } else if !empty {
+                        // The gap is the end of this line, and the next word starts another.
+                        used = max;
                     }
                 } else {
                     while i < bytes.len() && bytes[i] != b' ' {
@@ -218,6 +222,9 @@ pub fn wrap(spans: Vec<Span<'static>>, max: usize, hang: Vec<Span<'static>>) -> 
                         word.push((piece, style));
                         word_width = piece.len();
                         place(&mut lines, &mut word, &mut word_width, &mut used, &mut empty, true);
+                    } else if !empty {
+                        // The gap is the end of this line, and the next word starts another.
+                        used = max;
                     }
                 } else {
                     word.push((piece, style));
@@ -823,6 +830,24 @@ mod tests {
 
     fn md(source: &str, max: usize) -> Vec<String> {
         shown(&markdown(source, max, Style::new()))
+    }
+
+    #[test]
+    fn control_characters_beyond_ascii_are_removed_too() {
+        assert_eq!(plain("a\u{9b}31mb\u{9d}c"), "a31mbc");
+        assert_eq!(plain("Grüße, 漢\nok"), "Grüße, 漢\nok");
+    }
+
+    #[test]
+    fn a_wide_gap_never_glues_two_words_together() {
+        for text in ["legatus muster         # which agent CLIs", "größe muster         # which agent CLIs"] {
+            for wide in 8..60 {
+                let lines = wrap(vec![Span::raw(text)], wide, Vec::new());
+                let all: Vec<String> = lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
+                assert!(!all.iter().any(|l| l.contains("muster#")), "{wide}: {all:?}");
+                assert!(all.iter().all(|l| width(l) <= wide), "{wide}: {all:?}");
+            }
+        }
     }
 
     #[test]

@@ -9,14 +9,11 @@ use crate::models::UsageStats;
 use crate::providers::tool::{clip, seen_from};
 use crate::providers::{BackendRequest, BackendResponse, StreamSignal};
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use parking_lot::Mutex;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
@@ -740,33 +737,9 @@ pub fn with_instructions(req: &BackendRequest) -> String {
     }
 }
 
-/// Cached PATH lookup keyed by `(binary, PATH)` so repeated readiness checks and dispatches
-/// avoid re-scanning every directory on `$PATH`.
-fn resolve_binary(binary: &str) -> Option<PathBuf> {
-    if binary.contains('/') || binary.contains('\\') {
-        let p = PathBuf::from(binary);
-        return which::which(p).ok();
-    }
-    type BinaryCache = Mutex<HashMap<(String, OsString), Option<PathBuf>>>;
-    static CACHE: OnceLock<BinaryCache> = OnceLock::new();
-    let path_env = std::env::var_os("PATH").unwrap_or_default();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    {
-        let guard = cache.lock();
-        if let Some(found) = guard.get(&(binary.to_string(), path_env.clone())) {
-            return found.clone();
-        }
-    }
-    let found = which::which(binary).ok();
-    cache
-        .lock()
-        .insert((binary.to_string(), path_env), found.clone());
-    found
-}
-
 /// Find a CLI's program, or say plainly that it is missing.
 pub fn locate(provider: &str, label: &str, binary: &str) -> Result<PathBuf> {
-    resolve_binary(binary).ok_or_else(|| {
+    which::which(binary).map_err(|_| {
         LegatusError::provider_err(
             provider,
             format!("{label} is not installed (`{binary}` was not found)"),
@@ -777,9 +750,9 @@ pub fn locate(provider: &str, label: &str, binary: &str) -> Result<PathBuf> {
 
 /// Whether a CLI is installed, and where.
 pub fn presence(binary: &str) -> (bool, String) {
-    match resolve_binary(binary) {
-        Some(path) => (true, path.display().to_string()),
-        None => (false, format!("`{binary}` was not found")),
+    match which::which(binary) {
+        Ok(path) => (true, path.display().to_string()),
+        Err(_) => (false, format!("`{binary}` was not found")),
     }
 }
 
