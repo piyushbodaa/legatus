@@ -92,6 +92,8 @@ An id can be shortened to its beginning, and `last` is the latest campaign.
 | `--worktrees` | Give each agent a git worktree of its own (alias `--worktree`) |
 | `--json` | Print nothing but the whole result, as JSON |
 
+With `--tribune`, a task needs approval before its notes and messages are shared or dependent tasks can start. If review fails or the last revision is rejected, the task fails. You can still inspect its draft in the JSON result.
+
 Global flags accepted before any subcommand: `-C` / `--dir <path>` (working folder), `--config <file>`, and `--db <file>`.
 
 The report goes to standard output and everything else to standard error, so `legatus order "…" > report.md` leaves you with the report. The exit code is 0 when the order was carried out.
