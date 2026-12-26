@@ -35,6 +35,7 @@ Before you open a pull request:
 - Run `npm run check` and `npm run build`. Both should finish without errors.
 - Look at your change on a phone-sized screen and on a wide one.
 - Turn on "reduce motion" in your system settings and look again. Scenes should change without moving.
+- A merge to `main` puts the site live. `firebase.json` has its headers and the `/install` address.
 - Keep the words honest. Do not describe a feature as working until people can use it.
 
 By contributing, you agree that your work is released under the [MIT license](LICENSE).
