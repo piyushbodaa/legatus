@@ -78,7 +78,7 @@ Colours follow the terminal: true colour, 256 or 16 colours, and none with `NO_C
 | `legatus board …` | Script campaigns in open order |
 | `legatus init` | Write a settings file to start from |
 
-An id can be shortened to its beginning, and `last` is the latest campaign.
+An id can be shortened to its beginning, and `last` is the latest campaign of the project you are in.
 
 `order` takes these options. `march` takes those from `--with` on.
 
@@ -90,13 +90,14 @@ An id can be shortened to its beginning, and `last` is the latest campaign.
 | `-w`, `--with claude,codex` | Which cohorts take part. The first one plans and reports |
 | `-t`, `--tribune` | Have a second agent check each piece of work |
 | `--worktrees` | Give each agent a git worktree of its own (alias `--worktree`) |
+| `--timeout <minutes>` | Stop an agent that gives no sign of life for this long. 30 unless the settings say otherwise |
 | `--json` | Print nothing but the whole result, as JSON |
 
 With `--tribune`, a task needs approval before its notes and messages are shared or dependent tasks can start. If review fails or the last revision is rejected, the task fails. You can still inspect its draft in the JSON result.
 
 Global flags accepted before any subcommand: `-C` / `--dir <path>` (working folder), `--config <file>`, and `--db <file>`.
 
-The report goes to standard output and everything else to standard error, so `legatus order "…" > report.md` leaves you with the report. The exit code is 0 when the order was carried out.
+The report goes to standard output and everything else to standard error, so `legatus order "…" > report.md` leaves you with the report. The exit code is 0 when the order was carried out, 3 when there is a report but some of the work was not done, and 1 when it failed.
 
 Open order from a script:
 
@@ -135,8 +136,8 @@ Legatus works without any. `legatus init` writes a [file](legatus.example.toml) 
 
 | What | Where |
 | --- | --- |
-| Settings | `./legatus.toml`, or else `~/.config/legatus/legatus.toml` (macOS: `~/Library/Application Support/legatus/legatus.toml`; Windows: `%APPDATA%\legatus\legatus.toml`), or the file named with `--config` |
-| Records | `~/.local/share/legatus/legatus.db` (macOS: `~/Library/Application Support/legatus/legatus.db`; Windows: `%LOCALAPPDATA%\legatus\legatus.db`), or `./data/legatus.db` if that exists, or the file named with `--db` |
+| Settings | `legatus.toml` in the folder of the order or above it in the same repository, or else `~/.config/legatus/legatus.toml` (macOS: `~/Library/Application Support/legatus/legatus.toml`; Windows: `%APPDATA%\legatus\legatus.toml`), or the file named with `--config` |
+| Records | `~/.local/share/legatus/legatus.db` (macOS: `~/Library/Application Support/legatus/legatus.db`; Windows: `%LOCALAPPDATA%\legatus\legatus.db`), or the file named with `--db`. Early versions kept them in `./data/legatus.db`: `--db data/legatus.db` still reads those |
 
 For safety when running inside untrusted repositories, an implicitly loaded `./legatus.toml` cannot override provider binaries, custom CLI commands, extra arguments, or permission-bypass flags (`yolo`, `dangerously_skip_permissions`, etc.). Pass `--config ./legatus.toml` (or `LEGATUS_CONFIG`) explicitly to opt into those settings.
 
@@ -161,11 +162,13 @@ Legatus runs each CLI in the mode its makers offer for scripts, and reads the ev
 | `hermes` | `hermes chat --query-file - --oneshot --format stream-json` | `--resume` | `--worktree` |
 | `opencode` | `opencode run --format json` | `--session` | `--worktree` |
 
+Legatus makes the worktrees itself, in a folder `worktrees` next to its records, each on a branch such as `legatus/1a2b3c4d-server`. A part starts from your last commit and the changes of the parts it depends on, and what an agent changed is committed for it. When all is done, one branch such as `legatus/1a2b3c4d` has everything, and the report says how to merge it. In a wedge or a circle each agent keeps its own branch, and you choose. Worktrees stay until you remove them with `git worktree remove`. Agents in open order use the worktrees of their own CLI.
+
 With worktrees on, a cohort that has none can plan and review, but does not do any of the work.
 
 A second entry for the same CLI, such as `claude-cli-opus` next to `claude-cli`, is the senior of its cohort: it plans, reviews and reports.
 
-When an agent fails, Legatus tries again, and then hands the job to the next cohort. One that keeps failing is left alone for a while.
+When an agent fails, Legatus tries again, and then hands the job to the next cohort. One that was stopped because it went quiet is not replaced, since it may have left half of its work behind. One that keeps failing is left alone for a while.
 
 > **Antigravity**: Google's official Antigravity FAQ & Terms of Service explicitly permit invoking the unmodified `agy` binary in headless mode (`agy -p` / `stream-json`) as a local subagent/worker on your own machine for single-user use. Legatus strictly adheres to this — it spawns only the official local binary and never extracts OAuth tokens, proxies raw inference, or pools accounts across users.
 

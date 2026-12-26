@@ -12,7 +12,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 struct InFlightGuard<'a>(&'a AtomicUsize);
@@ -216,6 +216,19 @@ impl ModelRouter {
         (Vec::new(), 0)
     }
 
+    /// Whether a route leads to an agent CLI that can be given a worktree. Simulated agents
+    /// touch no files, so they need none.
+    pub fn needs_folder(&self, route_spec: &str) -> bool {
+        let named: Vec<&str> = match self.routes.get(route_spec) {
+            Some(route) => route.targets.iter().map(String::as_str).collect(),
+            None => route_spec.split(['>', ',']).map(str::trim).collect(),
+        };
+        named.into_iter().filter_map(|name| self.registry.get(name)).any(|entry| {
+            let kind = entry.backend.kind();
+            entry.config.enabled && kind.is_cli() && kind.works_apart()
+        })
+    }
+
     fn order_candidates(
         &self,
         route_key: &str,
@@ -259,14 +272,15 @@ impl ModelRouter {
     }
 
     /// Execute a request through a route with circuit breakers, concurrency semaphores,
-    /// retries, automatic failover, and timeouts.
+    /// retries and automatic failover. An agent that gives no sign of life for `quiet_secs`
+    /// is stopped.
     pub async fn execute(
         &self,
         mission_id: &str,
         task_id: Option<&str>,
         route_spec: &str,
         mut req: BackendRequest,
-        timeout_secs: u64,
+        quiet_secs: u64,
     ) -> Result<BackendResponse> {
         if req.cancel.is_cancelled() {
             return Err(LegatusError::Cancelled(format!(
@@ -283,7 +297,7 @@ impl ModelRouter {
         // Whoever wants agents kept apart must not find one at work in their own folder.
         candidates.retain(|name| {
             self.registry.get(name).is_none_or(|entry| {
-                let apart = req.use_worktree.unwrap_or(entry.config.use_worktree);
+                let apart = req.in_worktree || req.use_worktree.unwrap_or(entry.config.use_worktree);
                 !apart || entry.backend.kind().works_apart()
             })
         });
@@ -293,12 +307,17 @@ impl ModelRouter {
             )));
         }
 
+        if req.in_worktree {
+            req.use_worktree = Some(false);
+        }
+
         // A session can only be carried on by the provider that has it, so ask that one first.
         let session_owner = req.resume_provider.clone();
         if let Some(at) = candidates.iter().position(|c| Some(c) == session_owner.as_ref()) {
             candidates[..=at].rotate_right(1);
         }
 
+        let only_answers = matches!(req.phase.as_str(), "plan" | "critic" | "synthesize");
         let mut last_err: Option<LegatusError> = None;
 
         for (idx, provider_name) in candidates.iter().enumerate() {
@@ -375,7 +394,7 @@ impl ModelRouter {
                 } else {
                     None
                 };
-                let outcome = if timeout_secs > 0 {
+                let outcome = if quiet_secs > 0 {
                     // Use a child cancel token so timeouts ask the CLI to stop gracefully first.
                     let mut timed_req = if is_last_try {
                         std::mem::take(&mut req)
@@ -384,14 +403,28 @@ impl ModelRouter {
                     };
                     let child_cancel = timed_req.cancel.child_token();
                     timed_req.cancel = child_cancel.clone();
+                    // Whatever it says or does counts. Long work is fine, silence is not.
+                    let heard = Arc::new(Mutex::new(Instant::now()));
+                    let (inner, seen) = (timed_req.stream_sink.take(), heard.clone());
+                    timed_req.stream_sink = Some(Arc::new(move |signal| {
+                        *seen.lock() = Instant::now();
+                        if let Some(sink) = &inner {
+                            sink(signal);
+                        }
+                    }));
+                    let limit = Duration::from_secs(quiet_secs);
                     let exec_fut = reg.backend.execute(timed_req);
                     tokio::pin!(exec_fut);
-                    tokio::select! {
-                        res = &mut exec_fut => res,
-                        _ = tokio::time::sleep(Duration::from_secs(timeout_secs)) => {
+                    loop {
+                        let left = limit.saturating_sub(heard.lock().elapsed());
+                        if left.is_zero() {
                             child_cancel.cancel();
                             let _ = tokio::time::timeout(Duration::from_millis(250), &mut exec_fut).await;
-                            Err(LegatusError::Timeout(timeout_secs))
+                            break Err(LegatusError::Timeout(quiet_secs));
+                        }
+                        tokio::select! {
+                            res = &mut exec_fut => break res,
+                            _ = tokio::time::sleep(left) => {}
                         }
                     }
                 } else {
@@ -420,6 +453,11 @@ impl ModelRouter {
                     }
                     Err(err) => {
                         probe.record_failure();
+                        // Whoever does the work may have left half of it behind. Starting over
+                        // on top of that would make it worse.
+                        if matches!(err, LegatusError::Timeout(_)) && !only_answers {
+                            return Err(err);
+                        }
                         let retryable = err.is_retryable();
                         last_err = Some(err);
 

@@ -999,7 +999,7 @@ targets = ["anthropic", "mock"]
     )
     .unwrap();
 
-    let cfg = LegatusConfig::load(Some(&cfg_path)).expect("legacy config file must load");
+    let cfg = LegatusConfig::load(Some(&cfg_path), dir.path()).expect("legacy config file must load");
     let engine = OrchestratorEngine::new(cfg).expect("engine init");
     let mut req = base_request("Verify legacy config runs", Topology::Dag);
     req.tasks = vec![TaskNodeSpec {

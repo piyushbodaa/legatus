@@ -56,6 +56,7 @@ pub async fn run(engine: OrchestratorEngine, start: Start) -> anyhow::Result<()>
     let statuses: Vec<_> = engine.router.provider_statuses().into_iter().map(|s| s.status).collect();
     let army = Arc::new(Army::muster(&engine.config, &statuses));
     let feed = Feed::start(engine.clone(), army, tx.clone(), tokio::runtime::Handle::current());
+    feed.watch_records();
     let gate = Gate::default();
     listen_for_the_end(tx.clone(), gate.clone());
 

@@ -103,14 +103,16 @@ impl Default for LegatusConfig {
 }
 
 impl LegatusConfig {
-    /// The configuration file that applies here, if there is one.
-    pub fn find() -> Option<PathBuf> {
-        Self::find_with_origin().map(|(path, _)| path)
+    /// The configuration file that applies to orders in a folder, if there is one.
+    pub fn find(folder: &Path) -> Option<PathBuf> {
+        Self::find_with_origin(folder).map(|(path, _)| path)
     }
 
-    fn find_with_origin() -> Option<(PathBuf, bool)> {
-        let local = PathBuf::from("legatus.toml");
-        if local.is_file() {
+    /// The project's own file, from the folder up to the top of its repository.
+    fn find_with_origin(folder: &Path) -> Option<(PathBuf, bool)> {
+        let top = project_of(folder);
+        let within = folder.ancestors().take_while(|f| f.starts_with(top));
+        if let Some(local) = within.map(|f| f.join("legatus.toml")).find(|f| f.is_file()) {
             return Some((local, true));
         }
         user_dir("XDG_CONFIG_HOME", ".config")
@@ -119,11 +121,11 @@ impl LegatusConfig {
             .map(|p| (p, false))
     }
 
-    pub fn load(path: Option<&Path>) -> Result<Self> {
+    pub fn load(path: Option<&Path>, folder: &Path) -> Result<Self> {
         let (cfg, untrusted_local) = match path {
             Some(p) => (Self::read_file(p)?, false),
-            // This folder's own file first, then the one for every folder.
-            None => match Self::find_with_origin() {
+            // The project's own file first, then the one for every folder.
+            None => match Self::find_with_origin(folder) {
                 Some((p, is_local)) => (Self::read_file(&p)?, is_local),
                 None => (Self::default(), false),
             },
@@ -247,15 +249,19 @@ impl Default for StorageConfig {
     }
 }
 
-/// One database for every folder you work in, unless this folder already has its own.
+/// The top of the repository a folder is in, or else the folder itself.
+pub fn project_of(folder: &Path) -> &Path {
+    folder.ancestors().find(|f| f.join(".git").exists()).unwrap_or(folder)
+}
+
+/// Where the first versions kept their records, if they were started in that folder.
+pub const OLD_RECORDS: &str = "data/legatus.db";
+
+/// One database for every folder you work in.
 fn default_db_path() -> String {
-    const LOCAL: &str = "./data/legatus.db";
-    if Path::new(LOCAL).exists() {
-        return LOCAL.to_string();
-    }
     match user_dir("XDG_DATA_HOME", ".local/share") {
         Some(dir) => dir.join("legatus.db").display().to_string(),
-        None => LOCAL.to_string(),
+        None => OLD_RECORDS.to_string(),
     }
 }
 
@@ -332,8 +338,9 @@ fn default_mission_concurrency() -> usize {
     8
 }
 
+/// Seconds without a sign of life. A build or a test run can be quiet for long.
 fn default_timeout_secs() -> u64 {
-    600
+    1800
 }
 
 fn default_max_revisions() -> u32 {

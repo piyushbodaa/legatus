@@ -4,9 +4,9 @@
 # only the sections you want to change. One thing to know: the [providers] and the [routes]
 # are each taken as a whole. If you list one provider, the others no longer exist.
 #
-# Legatus reads ./legatus.toml, or else ~/.config/legatus/legatus.toml (macOS:
+# Legatus reads the project's legatus.toml, or else ~/.config/legatus/legatus.toml (macOS:
 # ~/Library/Application Support/legatus/legatus.toml; Windows: %APPDATA%\legatus\legatus.toml).
-# `--config` names another file. For safety, an implicitly loaded ./legatus.toml cannot override
+# `--config` names another file. For safety, an implicitly loaded legatus.toml cannot override
 # binaries, extra_args, custom CLIs, or permission-bypass flags unless
 # explicitly selected with `--config` or LEGATUS_CONFIG.
 
@@ -16,7 +16,7 @@
 [orchestrator]
 max_global_concurrency = 32       # agents at work at the same time, in all campaigns
 default_mission_concurrency = 8   # the same, in one campaign
-default_task_timeout_secs = 600   # an agent that takes longer is stopped
+default_task_timeout_secs = 1800  # an agent that gives no sign of life for this long is stopped
 default_max_revisions = 1         # how often the tribune may send a piece of work back
 
 # A provider that fails this often in a row is left alone for a while.

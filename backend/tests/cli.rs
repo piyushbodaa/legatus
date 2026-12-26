@@ -245,3 +245,150 @@ fn sync_and_batched_board_cli_commands_round_trip() {
     let stopped = json_output(cli(&dir, &["board", "inspect", &board_id, "--json"]), true);
     assert_eq!(stopped["board"]["status"], "stopped");
 }
+
+/// Run Legatus with a stand-in for Claude Code, so nothing real is started.
+#[cfg(unix)]
+fn with_agent(dir: &TempDir, script: &str, args: &[&str]) -> Output {
+    use std::os::unix::fs::PermissionsExt;
+    let agent = dir.path().join("agent.sh");
+    std::fs::write(&agent, script).unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let settings = format!("[providers.claude-cli]\nkind = \"claude_cli\"\nbinary = {agent:?}\n");
+    std::fs::write(dir.path().join("agent.toml"), settings).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_legatus"))
+        .current_dir(dir)
+        .args(["--db", "records.db", "--config", "agent.toml", "-C", "repo"])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[cfg(unix)]
+fn git(folder: &std::path::Path, args: &[&str]) -> String {
+    let who = ["-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false"];
+    let output = Command::new("git").current_dir(folder).args(who).args(args).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_string()
+}
+
+#[cfg(unix)]
+#[test]
+fn work_in_worktrees_builds_on_itself_and_ends_up_on_one_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "--quiet"]);
+    std::fs::write(repo.join("start.txt"), "start").unwrap();
+    git(&repo, &["add", "--all"]);
+    git(&repo, &["commit", "--quiet", "-m", "start"]);
+    let plan = json!({
+        "objective": "Make two files",
+        "enable_critic": true,
+        "tasks": [
+            {"key": "one", "title": "One", "description": "MAKE_ONE"},
+            {"key": "two", "title": "Two", "description": "MAKE_TWO", "depends_on": ["one"]}
+        ]
+    });
+    std::fs::write(dir.path().join("plan.json"), plan.to_string()).unwrap();
+    // The second part only works if it can see the first. The tribune only approves of a
+    // change it can see, both in the message and in the folder it is started in.
+    let script = r#"#!/bin/sh
+said=$(cat)
+answer() { printf '{"type":"result","subtype":"success","session_id":"s","result":"%s","usage":{"input_tokens":1,"output_tokens":1}}\n' "$1"; }
+case "$said" in
+  *"What Was Really Changed"*"+made by one"*) [ -f one.txt ] && answer '{\"approved\": true, \"score\": 1, \"feedback\": \"good\"}' ;;
+  *"What Was Really Changed"*) answer '{\"approved\": false, \"score\": 0, \"feedback\": \"no change\"}' ;;
+  *MAKE_TWO*"Your Folder"*) cat one.txt > two.txt; answer two ;;
+  *MAKE_ONE*"Your Folder"*) echo "made by one" > one.txt; answer one ;;
+  *) answer "The report" ;;
+esac
+"#;
+    let plan = dir.path().join("plan.json");
+    let result = json_output(with_agent(&dir, script, &["march", plan.to_str().unwrap(), "--worktrees", "--json"]), true);
+    assert_eq!(result["mission"]["status"], "completed", "{result:#}");
+    let id = result["mission"]["id"].as_str().unwrap();
+    let branch = format!("legatus/{}", &id[..8]);
+    let report = result["mission"]["final_output"].as_str().unwrap();
+    assert!(report.contains(&format!("git merge {branch}")), "{report}");
+    assert_eq!(git(&repo, &["show", &format!("{branch}:two.txt")]), "made by one");
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+    assert!(!repo.join("one.txt").exists(), "your own files are left alone");
+    let inspected = json_output(with_agent(&dir, script, &["inspect", id, "--json"]), true);
+    let folder = inspected["tasks"][0]["working_dir"].as_str().unwrap();
+    assert!(folder.contains("worktrees"), "the records say where the work is: {folder}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_quiet_agent_is_stopped_once_and_a_busy_one_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("repo")).unwrap();
+    let plan = |quiet: bool| {
+        let plan = json!({"objective": "Wait", "task_timeout_secs": 2, "tasks": [
+            {"key": "a", "title": "Wait", "description": if quiet { "STAY_QUIET" } else { "KEEP_TALKING" }}]});
+        std::fs::write(dir.path().join("plan.json"), plan.to_string()).unwrap();
+        dir.path().join("plan.json").display().to_string()
+    };
+    let script = r#"#!/bin/sh
+said=$(cat)
+case "$said" in
+  *STAY_QUIET*) echo started >> tries.txt; sleep 20 ;;
+  *KEEP_TALKING*) for i in 1 2 3 4 5 6; do sleep 0.6
+    printf '{"type":"assistant","session_id":"s","message":{"content":[{"type":"tool_use","id":"t%s","name":"Bash","input":{"command":"make"}}]}}\n' $i; done ;;
+esac
+printf '{"type":"result","subtype":"success","session_id":"s","result":"done","usage":{"input_tokens":1,"output_tokens":1}}\n'
+"#;
+    let result = json_output(with_agent(&dir, script, &["march", &plan(false), "--json"]), true);
+    assert_eq!(result["mission"]["status"], "completed");
+    let result = json_output(with_agent(&dir, script, &["march", &plan(true), "--json"]), false);
+    let why = result["tasks"][0]["error"].as_str().unwrap();
+    assert!(why.contains("no sign of life for 2s"), "{why}");
+    let tries = std::fs::read_to_string(dir.path().join("repo/tries.txt")).unwrap();
+    assert_eq!(tries.lines().count(), 1, "it is not started over on top of half the work");
+}
+
+#[test]
+fn half_a_result_does_not_pass_for_a_whole_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let plan = json!({"objective": "Do three things", "worker_route": "alpha", "commander_route": "zulu", "tasks": [
+        {"key": "a", "title": "A", "description": "[MOCK_FAIL_ALWAYS]"},
+        {"key": "b", "title": "B", "description": "Fine"},
+        {"key": "c", "title": "C", "description": "Later", "depends_on": ["a"]}]});
+    std::fs::write(dir.path().join("plan.json"), plan.to_string()).unwrap();
+    let output = cli(&dir, &["march", "plan.json"]);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let told = String::from_utf8_lossy(&output.stderr);
+    assert!(told.contains("Partly done. 2 of 3 parts were not done. Failed: a. Skipped: c."), "{told}");
+    assert!(!output.stdout.is_empty(), "the report is still there");
+    let campaigns = json_output(cli(&dir, &["campaigns", "--json"]), true);
+    assert_eq!(campaigns[0]["status"], "partial");
+    assert!(String::from_utf8_lossy(&cli(&dir, &["recall"]).stdout).contains("Nothing is running"));
+}
+
+#[test]
+fn last_is_the_latest_of_this_project() {
+    let dir = tempfile::tempdir().unwrap();
+    for project in ["one", "two"] {
+        std::fs::create_dir_all(dir.path().join(project).join(".git")).unwrap();
+    }
+    std::fs::create_dir(dir.path().join("one/sub")).unwrap();
+    json_output(cli(&dir, &["-C", "one", "order", "First order", "--with", "zulu", "--json"]), true);
+    json_output(cli(&dir, &["-C", "two", "order", "Second order", "--with", "zulu", "--json"]), true);
+    let next = json_output(
+        cli(&dir, &["-C", "one/sub", "order", "Go on", "--with", "zulu", "--after", "last", "--json"]),
+        true,
+    );
+    let campaigns = json_output(cli(&dir, &["campaigns", "--json"]), true);
+    let latest = campaigns.as_array().unwrap().iter().find(|c| c["latest"] == next["mission"]["id"]).unwrap();
+    assert!(latest["title"].as_str().unwrap().contains("First order"), "{campaigns:#}");
+}
+
+#[test]
+fn a_board_takes_the_names_that_muster_shows_and_no_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let wrong = cli(&dir, &["board", "create", "Team", "--agents", "ada:nobody"]);
+    assert!(!wrong.status.success());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("there is no cohort nobody. There are: "), "{wrong:?}");
+    let failing = ["board", "create", "Team", "--agents", "ada:alpha", "--message", "@ada [MOCK_FAIL_ALWAYS]"];
+    assert_eq!(cli(&dir, &failing).status.code(), Some(1), "nobody answered");
+}

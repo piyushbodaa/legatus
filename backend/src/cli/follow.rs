@@ -8,7 +8,7 @@ use crate::models::{CreateMissionRequest, MissionStatus, SwarmEventKind};
 use crate::orchestrator::OrchestratorEngine;
 use crate::store::Store;
 use crate::tui::feed::{self, Feed, Msg};
-use crate::tui::model::{Campaign, Entry, Phase};
+use crate::tui::model::{Campaign, Entry, Phase, Tone};
 use crate::tui::{amount, duration, fit, log_entry, motion, theme};
 use anyhow::Result;
 use ratatui::text::{Line, Span};
@@ -17,6 +17,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
+
+/// There is a result, but some of the work was not done. 2 stands for a wrong command line.
+const PARTLY: u8 = 3;
 
 /// Send out an order, and follow it to its end.
 pub async fn mission(
@@ -30,10 +33,10 @@ pub async fn mission(
     if json {
         let detail = engine.run_mission_blocking(request).await?;
         let _ = print::json(&detail)?;
-        return Ok(if detail.mission.status == MissionStatus::Completed {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
+        return Ok(match detail.mission.status {
+            MissionStatus::Completed => ExitCode::SUCCESS,
+            MissionStatus::Partial => PARTLY.into(),
+            _ => ExitCode::FAILURE,
         });
     }
     let (tx, rx) = channel();
@@ -43,7 +46,23 @@ pub async fn mission(
     let follow_task = tokio::task::spawn_blocking(move || follower.run());
     let _ = handle.await;
     let ended = follow_task.await??;
-    Ok(if ended == Phase::Done { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+    Ok(match ended {
+        Phase::Done => ExitCode::SUCCESS,
+        Phase::Partial => PARTLY.into(),
+        _ => ExitCode::FAILURE,
+    })
+}
+
+/// How a board has ended: well, unless somebody could not finish.
+fn verdict(campaign: &Campaign, told: usize) -> ExitCode {
+    let news = || campaign.log.iter().skip(told);
+    let failed = news().any(|l| matches!(l.entry, Entry::Note(Tone::Bad, _)));
+    let answered = news().any(|l| matches!(l.entry, Entry::Dispatch { ok: true, .. }));
+    match (failed, answered) {
+        (false, _) => ExitCode::SUCCESS,
+        (true, true) => PARTLY.into(),
+        (true, false) => ExitCode::FAILURE,
+    }
 }
 
 /// Do something on a board that wakes agents, and follow them until all is quiet. What was
@@ -58,10 +77,12 @@ pub async fn board(
     // JSON callers only need the final settled board snapshot; wait directly on the
     // BoardEngine's idle Notify with zero Feed/Follower overhead or polling sleeps.
     if json {
+        let read = |id: &str| feed::read_campaign_for_report(&engine.store, army.clone(), id, true);
+        let told = before.map(read).transpose()?.map_or(0, |c| c.log.len());
         let id = wake(&engine.boards)?;
         engine.boards.wait_idle(&id).await;
         let _ = print::json(&engine.store.get_board_detail(&id)?)?;
-        return Ok(ExitCode::SUCCESS);
+        return Ok(verdict(&read(&id)?, told));
     }
 
     let (tx, rx) = channel();
@@ -70,6 +91,7 @@ pub async fn board(
         .map(|id| feed.read(id, true))
         .transpose()?
         .map_or(0, |c| c.log.len());
+    let feed_again = feed.clone();
     let id = wake(&engine.boards)?;
     let current = feed.read(&id, true)?;
     let replied = current
@@ -84,7 +106,7 @@ pub async fn board(
     } else {
         eprintln!("Nobody woke up. Name an agent with @, or everyone with @all.");
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(verdict(&feed_again.read(&id, true)?, told))
 }
 
 /// Print a campaign that is over, or how far it has come (synchronous fast path).
@@ -120,17 +142,20 @@ pub fn report_sync(
         let latest = store.get_mission(&latest_id)?;
         let report = latest
             .final_output
-            .filter(|_| latest.status == MissionStatus::Completed)
+            .filter(|_| matches!(latest.status, MissionStatus::Completed | MissionStatus::Partial))
             .map(|text| crate::tui::without_directives(&text));
+        if latest.status == MissionStatus::Partial {
+            eprintln!("Partly done. {}", latest.error.unwrap_or_default());
+        }
         (latest.title, !latest.status.is_terminal(), report)
     };
     match result {
         Some(text) => write_result(&text, pen, cols)?,
-        None if busy => println!("{title} is still running."),
-        None => println!(
+        None if busy => print::line(format!("{title} is still running.")),
+        None => print::line(format!(
             "{title} has no report. `legatus report {} --full` shows what happened.",
             print::short_id(id)
-        ),
+        )),
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -362,6 +387,7 @@ impl Follower {
         }
         facts.push(format!("legatus open {}", print::short_id(&campaign.id)));
         let line = Line::from(Span::styled(facts.join(" · "), theme::fg(theme::DIM)));
-        eprintln!("{}", self.pen.write(&line));
+        // Nobody has to be listening any more.
+        let _ = writeln!(std::io::stderr(), "{}", self.pen.write(&line));
     }
 }

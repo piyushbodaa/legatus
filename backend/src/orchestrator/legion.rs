@@ -5,6 +5,7 @@ use crate::models::{
 };
 use crate::orchestrator::dag::{self, DagRunContext};
 use crate::orchestrator::prompts;
+use crate::orchestrator::worktree::{self, Gathered};
 use crate::providers::BackendRequest;
 use chrono::Utc;
 use serde_json::json;
@@ -52,6 +53,7 @@ pub async fn run_legion(
         model_override: None,
         working_dir: mission.working_dir.clone(),
         use_worktree: Some(false),
+        in_worktree: false,
         resume_session_id: None,
         resume_provider: None,
         fresh_prompt: None,
@@ -227,12 +229,16 @@ pub async fn synthesize_mission(
     if ctx.cancel.is_cancelled() {
         return Err(LegatusError::Cancelled("recalled".into()));
     }
+    let (home, order, parts) = (ctx.trees.clone(), mission.clone(), completed_tasks.to_vec());
+    let Gathered { tree, note } =
+        dag::in_the_background(move || worktree::gather(&home, &order, &parts)).await?;
     // Nobody should be paid to report that nothing was done, and it has not been done well.
     let done = |t: &TaskNode| t.status == TaskStatus::Completed;
     if !completed_tasks.iter().any(done) {
         let why = completed_tasks.iter().find(|t| t.status == TaskStatus::Failed);
         let why = why.and_then(|t| Some(format!(". {}: {}", t.key, t.error.as_deref()?))).unwrap_or_default();
-        return Err(LegatusError::Internal(format!("nobody could do their part{why}")));
+        let left = if note.is_empty() { note } else { format!("\n\n{note}") };
+        return Err(LegatusError::Unfinished(format!("nobody could do their part{why}{left}")));
     }
     ctx.store
         .update_mission_status(&mission.id, MissionStatus::Synthesizing, None, None)?;
@@ -253,6 +259,7 @@ pub async fn synthesize_mission(
         .blackboard
         .render_context(&mission.id, "commander", 8000)
         .unwrap_or_default();
+    let folder = tree.as_ref().map(|t| t.folder.display().to_string());
 
     let synth_req = BackendRequest {
         agent_name: "commander:synthesizer".to_string(),
@@ -260,8 +267,9 @@ pub async fn synthesize_mission(
         system_prompt: Some(prompts::synthesizer_system_prompt()),
         prompt: prompts::synthesizer_user_prompt(&mission.objective, completed_tasks, &bb_ctx),
         model_override: None,
-        working_dir: mission.working_dir.clone(),
+        working_dir: folder.or_else(|| mission.working_dir.clone()),
         use_worktree: Some(false),
+        in_worktree: false,
         resume_session_id: None,
         resume_provider: None,
         fresh_prompt: None,
@@ -286,7 +294,22 @@ pub async fn synthesize_mission(
             synth_req,
             ctx.timeout_secs,
         )
-        .await?;
+        .await;
+    if let Some(tree) = tree {
+        let _ = dag::in_the_background(move || {
+            tree.close();
+            Ok(())
+        }).await;
+    }
+    let synth_resp = match synth_resp {
+        Ok(answer) => answer,
+        // The report is missing, but the work is not.
+        Err(LegatusError::Cancelled(why)) => return Err(LegatusError::Cancelled(why)),
+        Err(error) if !note.is_empty() => {
+            return Err(LegatusError::Unfinished(format!("the report could not be written: {error}\n\n{note}")));
+        }
+        Err(error) => return Err(error),
+    };
 
     let _ = ctx.store.add_mission_usage(&mission.id, &synth_resp.usage);
     let _ = ctx.store.insert_agent_run(&AgentRun {
@@ -307,5 +330,8 @@ pub async fn synthesize_mission(
         created_at: Utc::now(),
     });
 
-    Ok(synth_resp.content)
+    if note.is_empty() {
+        return Ok(synth_resp.content);
+    }
+    Ok(format!("{}\n\n{note}", synth_resp.content.trim_end()))
 }

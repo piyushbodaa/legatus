@@ -509,6 +509,19 @@ impl App {
                     self.feed.open(c.id.clone(), c.is_board, self.open_seq);
                 }
             }
+            Msg::Elsewhere => {
+                self.camp_stale = true;
+                // What happens here is announced. What another process does has to be read.
+                if let Some(c) = self.campaign.as_ref().filter(|_| self.view != View::Camp)
+                    && !self.reloading
+                    && !self.feed.engine.runs_here(&c.mission)
+                    && (!c.is_board || self.feed.engine.boards.is_board_idle(&c.id))
+                {
+                    self.reloading = true;
+                    self.opening += 1;
+                    self.feed.open(c.id.clone(), c.is_board, self.open_seq);
+                }
+            }
             Msg::Camp(camp) => {
                 let picked = self.picked.and_then(|i| self.camp.get(i)).map(|c| c.id.clone());
                 self.picked = picked.and_then(|id| camp.iter().position(|c| c.id == id));
@@ -569,7 +582,8 @@ impl App {
         match (event.kind, &extra) {
             (Kind::MissionCompleted | Kind::MissionFailed | Kind::MissionCancelled, Extra::Mission(mission)) => {
                 let id = crate::store::campaign_of(mission).to_string();
-                self.finished(&id, &mission.id, &mission.title, event.kind);
+                let partly = mission.status == crate::models::MissionStatus::Partial;
+                self.finished(&id, &mission.id, &mission.title, event.kind, partly);
             }
             (Kind::BoardAgentStateChanged, _)
                 if event.data["state"] == "waiting" && self.feed.engine.boards.is_board_idle(&event.mission_id) =>
@@ -602,11 +616,11 @@ impl App {
         }
     }
 
-    fn finished(&mut self, campaign: &str, mission: &str, title: &str, how: SwarmEventKind) {
+    fn finished(&mut self, campaign: &str, mission: &str, title: &str, how: SwarmEventKind, partly: bool) {
         if !self.finished_missions.insert(mission.to_string()) {
             return;
         }
-        let done = how == SwarmEventKind::MissionCompleted;
+        let done = how == SwarmEventKind::MissionCompleted && !partly;
         let waiting = self.queue.get_mut(campaign).filter(|q| !q.is_empty()).map(|q| q.remove(0));
         if let Some((order, standing)) = waiting {
             if done {
@@ -628,6 +642,7 @@ impl App {
             }
         }
         match how {
+            SwarmEventKind::MissionCompleted if partly => self.arrived(campaign, title, "partly done"),
             SwarmEventKind::MissionCompleted => self.arrived(campaign, title, "done"),
             SwarmEventKind::MissionFailed => self.arrived(campaign, title, "failed"),
             _ => {}
@@ -638,7 +653,12 @@ impl App {
         let in_sight = self.view != View::Camp && self.campaign.as_ref().is_some_and(|c| c.id == campaign);
         if !in_sight {
             self.unread.insert(campaign.to_string());
-            self.say(if how == "failed" { Tone::Bad } else { Tone::Good }, format!("{title}: {how}"));
+            let tone = match how {
+                "failed" => Tone::Bad,
+                "partly done" => Tone::Warn,
+                _ => Tone::Good,
+            };
+            self.say(tone, format!("{title}: {how}"));
         }
         if !self.focused {
             self.actions.push(Action::Notify(format!("{title}: {how}")));
@@ -677,12 +697,13 @@ impl App {
         }
         let trigger_finished = if again && !campaign.is_board && !campaign.phase.is_open() {
             let how = match campaign.phase {
-                Phase::Done => Some(SwarmEventKind::MissionCompleted),
+                Phase::Done | Phase::Partial => Some(SwarmEventKind::MissionCompleted),
                 Phase::Failed => Some(SwarmEventKind::MissionFailed),
                 Phase::Recalled => Some(SwarmEventKind::MissionCancelled),
                 _ => None,
             };
-            how.map(|h| (campaign.id.clone(), campaign.mission.clone(), campaign.title.clone(), h))
+            let partly = campaign.phase == Phase::Partial;
+            how.map(|h| (campaign.id.clone(), campaign.mission.clone(), campaign.title.clone(), h, partly))
         } else {
             None
         };
@@ -704,8 +725,8 @@ impl App {
             self.enter();
         }
         self.follow();
-        if let Some((cid, mid, title, how)) = trigger_finished {
-            self.finished(&cid, &mid, &title, how);
+        if let Some((cid, mid, title, how, partly)) = trigger_finished {
+            self.finished(&cid, &mid, &title, how, partly);
         }
     }
 
@@ -1533,7 +1554,7 @@ pub fn is_running(campaign: &CampaignSummary) -> bool {
     if campaign.is_board {
         campaign.working > 0
     } else {
-        !matches!(campaign.status.as_str(), "completed" | "failed" | "cancelled")
+        !matches!(campaign.status.as_str(), "completed" | "partial" | "failed" | "cancelled")
     }
 }
 

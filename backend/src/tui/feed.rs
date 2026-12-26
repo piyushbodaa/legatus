@@ -24,6 +24,8 @@ pub enum Msg {
     Event(Box<(SwarmEvent, Extra)>),
     /// Events went by too fast to follow. What is on screen has to be read again.
     Missed,
+    /// Another process has changed the records.
+    Elsewhere,
     Camp(Vec<CampaignSummary>),
     /// A campaign was read, or an order was accepted and this is its campaign.
     Opened(u64, Box<Campaign>),
@@ -102,6 +104,22 @@ impl Feed {
             }
         });
         feed
+    }
+
+    /// Notice what is done in other terminals. Asking costs next to nothing.
+    pub fn watch_records(&self) {
+        let feed = self.clone();
+        self.runtime.spawn(async move {
+            let mut known = feed.engine.store.changes_elsewhere().ok();
+            loop {
+                tokio::time::sleep(crate::orchestrator::LOOK_AROUND).await;
+                let now = feed.engine.store.changes_elsewhere().ok();
+                if now != known && feed.tx.send(Msg::Elsewhere).is_err() {
+                    return;
+                }
+                known = now;
+            }
+        });
     }
 
     fn extra(&self, event: &SwarmEvent) -> Extra {

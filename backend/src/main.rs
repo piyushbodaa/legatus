@@ -8,11 +8,21 @@ fn main() -> ExitCode {
     keep_log(&cli);
     match run_cli_sync(cli) {
         Ok(code) => code,
+        // Whoever reads the output has seen enough, as `head` does.
+        Err(error) if stopped_reading(&error) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("legatus: {}", why(&error));
             ExitCode::FAILURE
         }
     }
+}
+
+fn stopped_reading(error: &anyhow::Error) -> bool {
+    let closed = |e: &std::io::Error| e.kind() == std::io::ErrorKind::BrokenPipe;
+    error.chain().any(|e| {
+        e.downcast_ref::<std::io::Error>().is_some_and(closed)
+            || e.downcast_ref::<serde_json::Error>().is_some_and(|e| e.io_error_kind() == Some(std::io::ErrorKind::BrokenPipe))
+    })
 }
 
 /// Messages for whoever looks into a problem. They go to the file in `LEGATUS_LOG`, or

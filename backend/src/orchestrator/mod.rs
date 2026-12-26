@@ -3,6 +3,7 @@ pub mod dag;
 pub mod legion;
 pub mod prompts;
 pub mod swarm;
+pub mod worktree;
 
 use crate::blackboard::Blackboard;
 use crate::board::BoardEngine;
@@ -11,7 +12,7 @@ use crate::error::{LegatusError, Result};
 use crate::events::EventBus;
 use crate::models::{
     CreateMissionRequest, Mission, MissionDetail, MissionStatus, SwarmEvent, SwarmEventKind,
-    TaskNode, Topology, UsageStats,
+    TaskNode, TaskStatus, Topology, UsageStats,
 };
 use crate::providers::ProviderRegistry;
 use crate::router::ModelRouter;
@@ -72,7 +73,7 @@ impl OrchestratorEngine {
     pub fn submit_mission(&self, req: CreateMissionRequest) -> Result<(Mission, JoinHandle<()>)> {
         if req.objective.trim().is_empty() {
             return Err(LegatusError::Validation(
-                "mission `objective` cannot be empty".to_string(),
+                "the order is empty. Say what has to be done".to_string(),
             ));
         }
 
@@ -213,6 +214,7 @@ impl OrchestratorEngine {
                 max_dynamic_tasks: req_clone.max_dynamic_tasks.unwrap_or(8),
                 default_phase: "worker".to_string(),
                 default_use_worktree: req_clone.use_worktree,
+                trees: worktree::home(&engine.config.storage.database_path),
                 cancel: cancel.clone(),
             };
 
@@ -247,18 +249,23 @@ impl OrchestratorEngine {
 
             match outcome {
                 Ok(final_output) => {
+                    let undone = engine.store.list_tasks(&mission_clone.id).map_or(None, |tasks| not_done(&tasks));
+                    let status = if undone.is_some() { MissionStatus::Partial } else { MissionStatus::Completed };
                     let _ = engine.store.update_mission_status(
                         &mission_clone.id,
-                        MissionStatus::Completed,
+                        status,
                         Some(&final_output),
-                        None,
+                        undone.as_deref(),
                     );
                     let final_mission = engine.store.get_mission(&mission_clone.id).ok();
                     engine.events.emit(
                         SwarmEvent::new(
                             &mission_clone.id,
                             SwarmEventKind::MissionCompleted,
-                            format!("Mission '{}' completed successfully", mission_clone.title),
+                            match &undone {
+                                None => format!("Mission '{}' completed successfully", mission_clone.title),
+                                Some(what) => format!("Mission '{}' was partly done. {what}", mission_clone.title),
+                            },
                         )
                         .with_data(json!({
                             "usage": final_mission.map(|m| m.usage),
@@ -350,6 +357,11 @@ impl OrchestratorEngine {
         let _ = self.store.flush_events();
     }
 
+    /// Whether this process carries out a mission, and hears about it at once.
+    pub fn runs_here(&self, mission_id: &str) -> bool {
+        self.active_tokens.lock().contains_key(mission_id)
+    }
+
     /// Missions running at this moment.
     pub fn running_missions(&self) -> usize {
         self.active_tokens.lock().len()
@@ -367,7 +379,8 @@ impl OrchestratorEngine {
             .to_string();
         req.metadata.insert("campaign".into(), json!(campaign));
         req.initial_blackboard.insert("earlier_order".into(), json!(earlier.objective));
-        if let Some(report) = earlier.final_output.or(earlier.error) {
+        let both = [earlier.error, earlier.final_output].into_iter().flatten().collect::<Vec<_>>().join("\n\n");
+        if let Some(report) = Some(both).filter(|b| !b.is_empty()) {
             req.initial_blackboard
                 .insert("earlier_report".into(), json!(crate::providers::tool::clip(&report, 6_000)));
         }
@@ -428,6 +441,27 @@ async fn run_explicit_dag(
     let nodes: Vec<TaskNode> = specs.into_iter().map(|s| dag::node(mission, s)).collect();
     let completed = dag::execute_dag(mission, nodes, ctx.clone()).await?;
     legion::synthesize_mission(mission, &completed, &ctx).await
+}
+
+/// What of the work was not done, if anything: `1 of 3 parts was not done. b failed.`
+fn not_done(tasks: &[TaskNode]) -> Option<String> {
+    let names = |status: TaskStatus| {
+        let keys: Vec<&str> = tasks.iter().filter(|t| t.status == status).map(|t| t.key.as_str()).collect();
+        (keys.len(), keys.join(", "))
+    };
+    let ((failed, who_failed), (skipped, who_skipped)) = (names(TaskStatus::Failed), names(TaskStatus::Skipped));
+    let count = failed + skipped;
+    if count == 0 {
+        return None;
+    }
+    let mut said = format!("{count} of {} parts {} not done.", tasks.len(), if count == 1 { "was" } else { "were" });
+    if failed > 0 {
+        said.push_str(&format!(" Failed: {who_failed}."));
+    }
+    if skipped > 0 {
+        said.push_str(&format!(" Skipped: {who_skipped}."));
+    }
+    Some(said)
 }
 
 /// The first line of an order, short enough for a list.
