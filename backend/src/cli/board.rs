@@ -15,12 +15,13 @@ use crate::models::{
 use crate::orchestrator::OrchestratorEngine;
 use crate::store::Store;
 use crate::tui::theme;
-use anyhow::Result;
+use anyhow::{Result, bail};
 use chrono::Utc;
 use clap::Subcommand;
 use ratatui::text::{Line, Span};
 use serde_json::json;
 use std::io::{BufWriter, Write};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -36,7 +37,7 @@ pub enum BoardCommand {
         /// What the agents are there for. All of them read it
         #[arg(short, long, default_value = "")]
         goal: String,
-        /// Who takes part: `name:provider` or `name:provider:role`, separated by commas
+        /// Who takes part: `name:cohort` or `name:cohort:role`, separated by commas
         #[arg(short, long, value_name = "AGENTS")]
         agents: Option<String>,
         /// The first order. Name agents with @name, or everyone with @all
@@ -76,7 +77,7 @@ pub enum BoardCommand {
     Enlist {
         board_id: String,
         handle: String,
-        /// Its provider or route, as named in the settings
+        /// Its cohort, or a provider or route named in the settings
         #[arg(short, long, default_value = "cli-legion")]
         route: String,
         #[arg(long, default_value = "specialist")]
@@ -146,6 +147,7 @@ pub fn run_sync(
     config: &LegatusConfig,
     action: BoardCommand,
     folder: Option<String>,
+    here: &Path,
 ) -> Result<ExitCode> {
     match action {
         BoardCommand::Create {
@@ -173,7 +175,7 @@ pub fn run_sync(
                     department.trim().to_string()
                 },
                 goal: goal.trim().to_string(),
-                working_dir: folder.clone(),
+                working_dir: folder.clone().or_else(|| Some(here.display().to_string())),
                 status: BoardStatus::Active,
                 max_concurrency: concurrency
                     .unwrap_or(config.orchestrator.default_mission_concurrency)
@@ -185,7 +187,8 @@ pub fn run_sync(
                 created_at: now,
                 updated_at: now,
             };
-            let specs = roster(agents.as_deref(), folder.as_deref(), worktree);
+            let army = Army::from_config_only(config);
+            let specs = roster(config, &army, agents.as_deref(), folder.as_deref(), worktree)?;
             let mut seen = std::collections::HashSet::with_capacity(specs.len());
             let mut enlisted = Vec::with_capacity(specs.len());
             let mut batch_events = Vec::with_capacity(1 + specs.len());
@@ -276,16 +279,16 @@ pub fn run_sync(
                 };
                 return print::json(&detail);
             }
-            println!("{}", board.id);
+            print::line(&board.id);
         }
         BoardCommand::List { limit, json } => {
             if json {
                 return print::json(&store.list_boards(limit, 0)?);
             }
-            print::campaigns(&store.list_board_campaigns(limit)?);
+            print::campaigns(&store.list_board_campaigns(limit)?, here);
         }
         BoardCommand::Inspect { board_id, json } => {
-            let id = store.resolve_board(&board_id)?;
+            let id = find_board(store, &board_id, here)?;
             if json {
                 return print::json(&store.get_board_detail(&id)?);
             }
@@ -293,7 +296,7 @@ pub fn run_sync(
             return follow::report_sync(store, army, &id, true, true);
         }
         BoardCommand::Enlist { board_id, handle, route, role, worktree, brief: _ } => {
-            let id = store.resolve_board(&board_id)?;
+            let id = find_board(store, &board_id, here)?;
             let board = store.get_board(&id)?;
             let existing = store.list_board_agents(&id)?;
             let agent = enlist_sync(
@@ -303,7 +306,7 @@ pub fn run_sync(
                     handle,
                     role,
                     department: None,
-                    route,
+                    route: who(config, &Army::from_config_only(config), &route)?,
                     model_override: None,
                     system_prompt: None,
                     working_dir: folder,
@@ -312,10 +315,10 @@ pub fn run_sync(
                 },
                 &existing,
             )?;
-            println!("{} joined as {}, through {}.", agent.handle, agent.role, agent.route);
+            print::line(format!("{} joined as {}, through {}.", agent.handle, agent.role, agent.route));
         }
         BoardCommand::Graph { board, json } => {
-            let board = board.map(|b| store.resolve_board(&b)).transpose()?;
+            let board = board.map(|b| find_board(store, &b, here)).transpose()?;
             let graph = store.build_swarm_graph(board.as_deref())?;
             if json {
                 return print::json(&graph);
@@ -323,7 +326,7 @@ pub fn run_sync(
             print_graph(&graph);
         }
         BoardCommand::Pause { board_id } => {
-            let id = store.resolve_board(&board_id)?;
+            let id = find_board(store, &board_id, here)?;
             let _ = store.get_board(&id)?;
             store.update_board_status(&id, BoardStatus::Paused)?;
             store.insert_event(&SwarmEvent::new(
@@ -332,10 +335,10 @@ pub fn run_sync(
                 "Board paused — agents will not wake on new @mentions until resumed",
             ))?;
             let board = store.get_board(&id)?;
-            println!("{} is halted.", board.name);
+            print::line(format!("{} is halted.", board.name));
         }
         BoardCommand::Resume { board_id } => {
-            let id = store.resolve_board(&board_id)?;
+            let id = find_board(store, &board_id, here)?;
             let was = store.get_board(&id)?.status;
             store.update_board_status(&id, BoardStatus::Active)?;
             if was == BoardStatus::Stopped {
@@ -360,17 +363,17 @@ pub fn run_sync(
                 SwarmEventKind::BoardStatusChanged,
                 "Board resumed — agents are listening for @mentions",
             ))?;
-            println!("{} is ready again.", board.name);
+            print::line(format!("{} is ready again.", board.name));
         }
         BoardCommand::Stop { board_id } => {
-            let id = store.resolve_board(&board_id)?;
+            let id = find_board(store, &board_id, here)?;
             let ev = SwarmEvent::new(
                 &id,
                 SwarmEventKind::BoardStatusChanged,
                 "Board stopped and all running CLI agents terminated",
             );
             let board = store.stop_board_tx(&id, Some(&ev))?;
-            println!("{} is dismissed.", board.name);
+            print::line(format!("{} is dismissed.", board.name));
         }
         BoardCommand::Post { .. } | BoardCommand::Watch { .. } => {
             unreachable!("waking board commands run on the async path")
@@ -453,6 +456,7 @@ pub async fn run(
     army: Arc<Army>,
     action: BoardCommand,
     folder: Option<String>,
+    here: &Path,
 ) -> Result<ExitCode> {
     let store = &engine.store;
     let boards = &engine.boards;
@@ -473,11 +477,11 @@ pub async fn run(
                 name,
                 department,
                 goal,
-                working_dir: folder.clone(),
+                working_dir: folder.clone().or_else(|| Some(here.display().to_string())),
                 max_concurrency: concurrency,
                 max_messages: None,
                 max_hops: Some(max_hops),
-                agents: roster(agents.as_deref(), folder.as_deref(), worktree),
+                agents: roster(&engine.config, &army, agents.as_deref(), folder.as_deref(), worktree)?,
                 initial_message: message,
             };
             if request.initial_message.as_deref().is_some_and(|m| !m.trim().is_empty()) {
@@ -487,28 +491,28 @@ pub async fn run(
             if json {
                 return print::json(&detail);
             }
-            println!("{}", detail.board.id);
+            print::line(detail.board.id);
         }
         BoardCommand::List { limit, json } => {
             if json {
                 return print::json(&store.list_boards(limit, 0)?);
             }
-            print::campaigns(&store.list_board_campaigns(limit)?);
+            print::campaigns(&store.list_board_campaigns(limit)?, here);
         }
         BoardCommand::Inspect { board_id, json } => {
-            let id = store.resolve_board(&board_id)?;
+            let id = find_board(store, &board_id, here)?;
             if json {
                 return print::json(&store.get_board_detail(&id)?);
             }
             return follow::report(engine, army, &id, true, true).await;
         }
         BoardCommand::Enlist { board_id, handle, route, role, worktree, brief } => {
-            let id = store.resolve_board(&board_id)?;
+            let id = find_board(store, &board_id, here)?;
             let request = EnlistAgentRequest {
                 handle,
                 role,
                 department: None,
-                route,
+                route: who(&engine.config, &army, &route)?,
                 model_override: None,
                 system_prompt: None,
                 working_dir: folder,
@@ -519,15 +523,15 @@ pub async fn run(
                 return follow::board(engine, army, false, Some(&id), |b| b.enlist_agent(&id, request).map(|_| id.clone())).await;
             }
             let agent = boards.enlist_agent(&id, request)?;
-            println!("{} joined as {}, through {}.", agent.handle, agent.role, agent.route);
+            print::line(format!("{} joined as {}, through {}.", agent.handle, agent.role, agent.route));
         }
         BoardCommand::Post { board_id, content, sender, wait: _, json } => {
-            let id = store.resolve_board(&board_id)?;
+            let id = find_board(store, &board_id, here)?;
             let message = PostBoardMessageRequest { sender, sender_kind: "human".into(), content };
             return follow::board(engine, army, json, Some(&id), |b| b.post_message(&id, message).map(|_| id.clone())).await;
         }
         BoardCommand::Graph { board, json } => {
-            let board = board.map(|b| store.resolve_board(&b)).transpose()?;
+            let board = board.map(|b| find_board(store, &b, here)).transpose()?;
             let graph = boards.graph(board.as_deref())?;
             if json {
                 return print::json(&graph);
@@ -535,24 +539,58 @@ pub async fn run(
             print_graph(&graph);
         }
         BoardCommand::Pause { board_id } => {
-            let board = boards.pause_board(&store.resolve_board(&board_id)?)?;
-            println!("{} is halted.", board.name);
+            let board = boards.pause_board(&find_board(store, &board_id, here)?)?;
+            print::line(format!("{} is halted.", board.name));
         }
         BoardCommand::Resume { board_id } => {
-            let board = boards.resume_board(&store.resolve_board(&board_id)?)?;
-            println!("{} is ready again.", board.name);
+            let board = boards.resume_board(&find_board(store, &board_id, here)?)?;
+            print::line(format!("{} is ready again.", board.name));
         }
         BoardCommand::Stop { board_id } => {
-            let board = boards.stop_board(&store.resolve_board(&board_id)?)?;
-            println!("{} is dismissed.", board.name);
+            let board = boards.stop_board(&find_board(store, &board_id, here)?)?;
+            print::line(format!("{} is dismissed.", board.name));
         }
         BoardCommand::Watch { .. } => unreachable!("the interface is opened before this"),
     }
     Ok(ExitCode::SUCCESS)
 }
 
-/// `architect:agy-cli:architect,backend:codex-cli`
-fn roster(agents: Option<&str>, folder: Option<&str>, worktree: bool) -> Vec<EnlistAgentRequest> {
+/// Find a board by the beginning of its id, or the latest one of the project a folder is in.
+pub fn find_board(store: &Store, id: &str, folder: &Path) -> Result<String> {
+    if id != "last" {
+        return Ok(store.resolve_board(id)?);
+    }
+    let all = store.list_board_campaigns(usize::MAX)?;
+    match super::latest_here(&all, folder) {
+        Some(board) => Ok(board.id.clone()),
+        None if all.is_empty() => bail!("there are no boards yet"),
+        None => bail!("there are no boards in this project yet. `legatus board list` lists those from elsewhere"),
+    }
+}
+
+/// The provider or route behind a name: that of a cohort, as `--with` takes it, or one from
+/// the settings.
+fn who(config: &LegatusConfig, army: &Army, name: &str) -> Result<String> {
+    if config.routes.contains_key(name)
+        || name.split(['>', ',']).all(|part| config.providers.get(part.trim()).is_some_and(|p| p.enabled))
+    {
+        return Ok(name.to_string());
+    }
+    if let Some(cohort) = army.find(name) {
+        return Ok(cohort.provider.clone());
+    }
+    let known: Vec<&str> = army.cohorts.iter().map(|c| c.id.as_str()).collect();
+    bail!("there is no cohort {name}. There are: {}", known.join(", "))
+}
+
+/// `architect:antigravity:architect,backend:codex`
+fn roster(
+    config: &LegatusConfig,
+    army: &Army,
+    agents: Option<&str>,
+    folder: Option<&str>,
+    worktree: bool,
+) -> Result<Vec<EnlistAgentRequest>> {
     let entries = agents.unwrap_or_default().split(',').map(str::trim).filter(|s| !s.is_empty());
     entries
         .map(|entry| {
@@ -560,17 +598,17 @@ fn roster(agents: Option<&str>, folder: Option<&str>, worktree: bool) -> Vec<Enl
             let handle = parts.next().unwrap_or_default();
             let route = parts.next().filter(|p| !p.is_empty()).unwrap_or("cli-legion");
             let role = parts.next().filter(|p| !p.is_empty()).unwrap_or(handle);
-            EnlistAgentRequest {
+            Ok(EnlistAgentRequest {
                 handle: handle.to_string(),
                 role: role.to_string(),
                 department: None,
-                route: route.to_string(),
+                route: who(config, army, route)?,
                 model_override: None,
                 system_prompt: None,
                 working_dir: folder.map(String::from),
                 use_worktree: worktree.then_some(true),
                 initial_brief: None,
-            }
+            })
         })
         .collect()
 }

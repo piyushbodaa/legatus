@@ -262,11 +262,15 @@ pub fn draw_bar(app: &App, area: Rect, buf: &mut Buffer) {
     }
 
     let mut x = area.x + 1;
-    for (i, (key, what)) in keys(app).into_iter().enumerate() {
-        let gap = if i == 0 { 0 } else { 5 };
-        if x as usize + gap + width(key) + 1 + width(&what) + 2 > right as usize {
-            break;
-        }
+    let mut keys = keys(app);
+    // When there is no room for all, the way back and the way to all the others stay.
+    let wide = |keys: &[(&str, String)]| keys.iter().map(|(k, w)| width(k) + width(w) + 6).sum::<usize>();
+    while x as usize + wide(&keys) > right as usize + 3 {
+        let spare = keys.iter().rposition(|(key, _)| !matches!(*key, "Ctrl+x" | "Esc"));
+        let Some(at) = spare.or(keys.len().checked_sub(1)) else { break };
+        keys.remove(at);
+    }
+    for (i, (key, what)) in keys.into_iter().enumerate() {
         if i > 0 {
             x = put(buf, x, area.y, 5, vec![span("  │  ", theme::FAINT)]);
         }

@@ -279,6 +279,7 @@ pub(super) fn head(app: &mut App, area: Rect, buf: &mut Buffer) {
         Phase::Reporting => shimmer("Writing the report", app.clock(), theme::SOFT, theme::BRIGHT),
         Phase::Fighting => vec![span(format!("{working} at work"), theme::TEXT)],
         Phase::Done => vec![span("✓ ", theme::GOOD), span("Done", theme::TEXT)],
+        Phase::Partial => vec![span("! ", theme::WARN), span("Partly done", theme::TEXT)],
         Phase::Failed => vec![span("✗ ", theme::BAD), span("Failed", theme::TEXT)],
         Phase::Recalled => vec![span("Recalled", theme::SOFT)],
         Phase::Ready => vec![span("Ready", theme::SOFT)],

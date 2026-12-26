@@ -3,9 +3,10 @@ use crate::error::{LegatusError, Result};
 use crate::events::EventBus;
 use crate::models::{
     AgentMessage, AgentRun, CriticVerdict, Mission, SwarmEvent, SwarmEventKind, TaskNode,
-    TaskNodeSpec, TaskStatus, UsageStats,
+    TaskNodeSpec, TaskStatus, Topology, UsageStats,
 };
 use crate::orchestrator::prompts;
+use crate::orchestrator::worktree::{self, Tree};
 use crate::providers::tool::ToolKind;
 use crate::providers::{BackendRequest, StreamSignal, StreamSink};
 use crate::router::ModelRouter;
@@ -15,6 +16,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -103,6 +105,8 @@ pub struct DagRunContext {
     pub max_dynamic_tasks: usize,
     pub default_phase: String,
     pub default_use_worktree: Option<bool>,
+    /// Where worktrees are made.
+    pub trees: PathBuf,
     pub cancel: CancellationToken,
 }
 
@@ -257,7 +261,7 @@ pub async fn execute_dag(
                             && t.status == TaskStatus::Pending
                         {
                             t.status = TaskStatus::Skipped;
-                            t.error = Some("skipped due to failed upstream dependency".to_string());
+                            t.error = Some(format!("skipped, because {failed_key} did not finish"));
                             t.completed_at = Some(Utc::now());
                             skipped_events.push(
                                 SwarmEvent::new(
@@ -269,7 +273,8 @@ pub async fn execute_dag(
                                     ),
                                 )
                                 .with_task(&t.id)
-                                .with_agent(&t.key),
+                                .with_agent(&t.key)
+                                .with_data(json!({ "error": t.error })),
                             );
                             skipped_tasks.push(t.clone());
                             skip_queue.push_back(child_key.clone());
@@ -506,6 +511,58 @@ fn failed_review(ctx: &DagRunContext, mut task: TaskNode, status: TaskStatus, re
     TaskOutcome { task, spawned: Vec::new(), pending_persist: None }
 }
 
+/// Give a task a worktree of its own, if it is meant to have one.
+async fn own_tree(mission: &Mission, task: &TaskNode, ctx: &DagRunContext) -> Result<Option<Tree>> {
+    let route = if task.route.trim().is_empty() { &mission.worker_route } else { &task.route };
+    let wanted = task.use_worktree.or(ctx.default_use_worktree);
+    if !wanted.unwrap_or_else(|| ctx.router.wants_worktree(route)) || !ctx.router.needs_folder(route) {
+        return Ok(None);
+    }
+    // In a circle everybody reads what the others say, but goes on with their own work.
+    let seat = |key: &str| key.split_once('_').map(|(_, seat)| seat.to_string());
+    let own = |key: &&String| mission.topology != Topology::Council || seat(key) == seat(&task.key);
+    let builds_on: Vec<String> =
+        task.depends_on.iter().filter(own).map(|key| worktree::task_branch(&mission.id, key)).collect();
+    // An order goes on from what the ones before it in the campaign have changed.
+    let mut earlier = Vec::new();
+    if task.depends_on.is_empty() {
+        let campaign = ctx.store.campaign_missions(crate::store::campaign_of(mission))?;
+        for before in campaign.into_iter().take_while(|m| m.id != mission.id) {
+            let tasks = ctx.store.list_tasks(&before.id)?;
+            earlier.push((before, tasks));
+        }
+    }
+    let folder = worktree::folder_of(mission, Some(task))?;
+    let (home, branch) = (ctx.trees.clone(), worktree::task_branch(&mission.id, &task.key));
+    in_the_background(move || {
+        let mut builds_on = builds_on;
+        builds_on.extend(worktree::earlier_work(&folder, &earlier));
+        worktree::open(&home, branch, &folder, &builds_on)
+    })
+    .await
+    .map(Some)
+}
+
+/// Git takes its time, and must not hold up everybody else.
+pub(super) async fn in_the_background<T: Send + 'static>(job: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(job).await.map_err(|e| LegatusError::Internal(e.to_string()))?
+}
+
+fn failed(ctx: &DagRunContext, mut task: TaskNode, error: &LegatusError) -> TaskOutcome {
+    let why = error.to_string();
+    task.status = TaskStatus::Failed;
+    task.error = Some(why.clone());
+    task.completed_at = Some(Utc::now());
+    let _ = ctx.store.upsert_task(&task);
+    ctx.events.emit(
+        SwarmEvent::new(&task.mission_id, SwarmEventKind::TaskFailed, format!("Task '{}' failed: {why}", task.key))
+            .with_task(&task.id)
+            .with_agent(&task.key)
+            .with_data(json!({ "error": why })),
+    );
+    TaskOutcome { task, spawned: Vec::new(), pending_persist: None }
+}
+
 async fn run_single_task(
     mission: Mission,
     mut task: TaskNode,
@@ -530,6 +587,15 @@ async fn run_single_task(
         })),
     );
 
+    let tree = match own_tree(&mission, &task, &ctx).await {
+        Ok(tree) => tree,
+        Err(error) => return failed(&ctx, task, &error),
+    };
+    if let Some(tree) = &tree {
+        task.working_dir = Some(tree.folder.display().to_string());
+        let _ = ctx.store.upsert_task(&task);
+    }
+
     let mut revision_feedback: Option<String> = None;
     let max_revisions = if mission.enable_critic { mission.max_revisions } else { 0 };
 
@@ -551,6 +617,7 @@ async fn run_single_task(
             &upstream_outputs,
             &bb_ctx,
             revision_feedback.as_deref(),
+            tree.as_ref(),
         );
 
         let stream_sink = make_stream_sink(ctx.events.clone(), mission.id.clone(), Some(task.id.clone()), task.key.clone());
@@ -563,6 +630,7 @@ async fn run_single_task(
             model_override: task.model_override.clone(),
             working_dir: task.working_dir.clone().or_else(|| mission.working_dir.clone()),
             use_worktree: task.use_worktree.or(ctx.default_use_worktree),
+            in_worktree: tree.is_some(),
             resume_session_id: task.session_id.clone(),
             resume_provider: task.assigned_provider.clone(),
             fresh_prompt: None,
@@ -618,6 +686,22 @@ async fn run_single_task(
                 };
 
                 task.output = Some(resp.content.clone());
+                let mut changes = None;
+                if let Some(tree) = tree.clone() {
+                    let title = task.title.clone();
+                    let kept = in_the_background(move || {
+                        tree.commit(&title)?;
+                        tree.diff()
+                    });
+                    match kept.await {
+                        Ok(diff) => changes = Some(diff),
+                        Err(error) => {
+                            let _ = ctx.store.add_mission_usage(&mission.id, &resp.usage);
+                            let _ = ctx.store.insert_agent_run(&run_record);
+                            return failed(&ctx, task, &error);
+                        }
+                    }
+                }
                 let worker_persisted = if mission.enable_critic {
                     let _ = ctx.store.add_mission_usage(&mission.id, &resp.usage);
                     let _ = ctx.store.insert_agent_run(&run_record);
@@ -644,10 +728,12 @@ async fn run_single_task(
                         agent_name: format!("tribune:{}", task.key),
                         phase: "critic".to_string(),
                         system_prompt: Some(prompts::critic_system_prompt()),
-                        prompt: prompts::critic_user_prompt(&mission.objective, &task, &resp.content),
+                        prompt: prompts::critic_user_prompt(&mission.objective, &task, &resp.content, changes.as_deref()),
                         model_override: None,
-                        working_dir: mission.working_dir.clone(),
+                        // Where the work is, so the tribune can look at it and run it.
+                        working_dir: task.working_dir.clone().or_else(|| mission.working_dir.clone()),
                         use_worktree: Some(false),
+                        in_worktree: false,
                         resume_session_id: None,
                         resume_provider: None,
                         fresh_prompt: None,

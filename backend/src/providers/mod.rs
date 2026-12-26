@@ -52,6 +52,8 @@ pub struct BackendRequest {
     pub model_override: Option<String>,
     pub working_dir: Option<String>,
     pub use_worktree: Option<bool>,
+    /// `working_dir` is a worktree already, which Legatus made. The CLI makes none.
+    pub in_worktree: bool,
     pub resume_session_id: Option<String>,
     /// Which provider that session belongs to. No other one can carry it on.
     pub resume_provider: Option<String>,

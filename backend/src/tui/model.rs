@@ -325,6 +325,8 @@ pub enum Phase {
     Fighting,
     Reporting,
     Done,
+    /// There is a report, but some of the work was not done.
+    Partial,
     Failed,
     Recalled,
     /// A board with nobody at work.
@@ -708,6 +710,7 @@ impl Campaign {
         self.ended = Some(at);
         let (phase, state) = match mission.status {
             MissionStatus::Completed => (Phase::Done, State::Done),
+            MissionStatus::Partial => (Phase::Partial, State::Done),
             MissionStatus::Cancelled => (Phase::Recalled, State::Stopped),
             _ => (Phase::Failed, State::Failed),
         };
@@ -722,7 +725,7 @@ impl Campaign {
         let seconds = self.started.map(|s| (at - s).num_seconds().max(0) as u64);
         let commander = self.position(&mission.id).unwrap_or(0);
         let entry = match (&mission.final_output, phase) {
-            (Some(text), Phase::Done) => {
+            (Some(text), Phase::Done | Phase::Partial) => {
                 self.agents[commander].say(text);
                 Entry::Report { agent: commander, text: without_directives(text) }
             }
@@ -736,6 +739,10 @@ impl Campaign {
             _ => Entry::Note(Tone::Bad, mission.error.clone().unwrap_or_else(|| "The order failed.".into())),
         };
         self.log.push(Logged { entry, seconds });
+        // Below the report, where it is not missed.
+        if let (Phase::Partial, Some(what)) = (phase, &mission.error) {
+            self.note(Tone::Warn, format!("Partly done. {what}"));
+        }
     }
 
     /// Add an agent for a task, or bring it up to date.
@@ -767,6 +774,7 @@ impl Campaign {
         if let ExtraRef::Task(task) = extra {
             said = task.output.clone().unwrap_or(said);
             agent.usage = task.usage.clone();
+            agent.folder = task.working_dir.clone().or(agent.folder.take());
             agent.provider = task.assigned_provider.clone().or(agent.provider.take());
             agent.model = task.assigned_model.clone().or(agent.model.take());
             if let (Some(provider), Some(id)) = (&task.assigned_provider, &task.session_id) {
@@ -786,6 +794,9 @@ impl Campaign {
             _ => TaskStatus::Failed,
         };
         let agent = &mut self.agents[i];
+        if let ExtraRef::Task(task) = extra {
+            agent.folder = task.working_dir.clone().or(agent.folder.take());
+        }
         agent.settle();
         let why = event.data["error"].as_str().map(readable_error);
         match status {
@@ -793,6 +804,9 @@ impl Campaign {
             TaskStatus::Skipped => {
                 agent.step(Step::Note(Tone::Quiet, "Not started, because the work it needs is missing.".into()));
                 agent.end(State::Stopped, at);
+                let name = agent.name.clone();
+                let why = why.unwrap_or_else(|| "skipped, because the work it needs is missing".into());
+                self.note(Tone::Warn, format!("{name}: {why}"));
             }
             _ => {
                 let why = why.unwrap_or_else(|| "It failed without saying why.".into());

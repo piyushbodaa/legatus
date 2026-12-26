@@ -186,6 +186,7 @@ fn entry(
     let mark = match campaign.status.as_str() {
         _ if running => span(app.tent(row), theme::RED_LIT),
         "completed" => span("✓", if unread { theme::GOOD } else { theme::DIM }),
+        "partial" => span("!", theme::WARN),
         "failed" => span("✗", theme::BAD),
         "cancelled" | "stopped" => span("○", theme::FAINT),
         "paused" => span("○", theme::WARN),

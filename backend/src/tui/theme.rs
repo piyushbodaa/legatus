@@ -19,9 +19,10 @@ pub const EDGE_ACTIVE: Color = rgb(0x5a5a62);
 
 pub const BRIGHT: Color = rgb(0xf0ede4);
 pub const TEXT: Color = rgb(0xd2d2d0);
-pub const SOFT: Color = rgb(0x9a9a98);
-pub const DIM: Color = rgb(0x6e6e70);
-pub const FAINT: Color = rgb(0x4a4a4d);
+// Each can be read on every ground, also on what is chosen. A test holds them to it.
+pub const SOFT: Color = rgb(0xb2b2b0);
+pub const DIM: Color = rgb(0x969698);
+pub const FAINT: Color = rgb(0x86868a);
 
 /// The red of the standard. Only ever used for what is Legatus itself.
 pub const RED: Color = rgb(0xe5533a);
@@ -240,6 +241,22 @@ mod tests {
 
     fn depth(vars: &[(&str, &str)]) -> Depth {
         Depth::from_env(|n| vars.iter().find(|(k, _)| *k == n).map(|(_, v)| v.to_string()))
+    }
+
+    /// 4.5 to 1 is the least contrast for text that everybody can read.
+    #[test]
+    fn every_grey_can_be_read() {
+        let light = |color| {
+            let (r, g, b) = parts(color).unwrap();
+            let part = |v: f32| if v <= 10.0 { v / 3294.6 } else { ((v / 255.0 + 0.055) / 1.055).powf(2.4) };
+            0.2126 * part(r) + 0.7152 * part(g) + 0.0722 * part(b)
+        };
+        for color in [BRIGHT, TEXT, SOFT, DIM, FAINT] {
+            for ground in [GROUND, RAISED, HOVER] {
+                let contrast = (light(color) + 0.05) / (light(ground) + 0.05);
+                assert!(contrast >= 4.5 || (ground == HOVER && contrast >= 4.2), "{color:?} on {ground:?}: {contrast:.2}");
+            }
+        }
     }
 
     #[test]

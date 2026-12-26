@@ -1,4 +1,5 @@
 use crate::models::{TaskNode, TaskNodeSpec};
+use crate::orchestrator::worktree::Tree;
 use serde_json::{Value, json};
 
 pub fn planner_system_prompt() -> String {
@@ -91,6 +92,7 @@ pub fn worker_user_prompt(
     upstream_outputs: &[(String, String, String)], // (key, title, output)
     blackboard_ctx: &str,
     critic_feedback: Option<&str>,
+    tree: Option<&Tree>,
 ) -> String {
     let mut prompt = format!(
         "## Overall Mission Objective\n{mission_objective}\n\n\
@@ -108,6 +110,25 @@ pub fn worker_user_prompt(
         for (k, title, out) in upstream_outputs {
             let trimmed = truncate_text(out, 6000);
             prompt.push_str(&format!("### [{k}] {title}\n{trimmed}\n\n"));
+        }
+    }
+
+    if let Some(tree) = tree {
+        prompt.push_str(&format!(
+            "\n## Your Folder\nYou work in a git worktree of your own: {}\nIt already has the changes of the parts you build on. Change files only there, also where a path above leads to the original folder. Your changes are committed for you.\n",
+            tree.folder.display()
+        ));
+        for place in &tree.elsewhere {
+            prompt.push_str(&format!(
+                "A part you build on was done in another repository. Its changes are not in your folder but in {}.\n",
+                place.display()
+            ));
+        }
+        if !tree.conflicts.is_empty() {
+            prompt.push_str(&format!(
+                "These branches could not be brought in, because they are in conflict: {}. If you need their changes, merge them and settle the conflicts first.\n",
+                tree.conflicts.join(", ")
+            ));
         }
     }
 
@@ -135,7 +156,17 @@ Return ONLY a valid JSON object with fields:
         .to_string()
 }
 
-pub fn critic_user_prompt(mission_objective: &str, task: &TaskNode, candidate_output: &str) -> String {
+pub fn critic_user_prompt(
+    mission_objective: &str,
+    task: &TaskNode,
+    candidate_output: &str,
+    changes: Option<&str>,
+) -> String {
+    let changes = match changes {
+        Some("") => "No files were changed.".to_string(),
+        Some(diff) => truncate_text(diff, 24_000),
+        None => "Not listed. Look at the files yourself.".to_string(),
+    };
     let criteria = task
         .verification_criteria
         .as_deref()
@@ -144,7 +175,9 @@ pub fn critic_user_prompt(mission_objective: &str, task: &TaskNode, candidate_ou
         "## Mission Objective\n{mission_objective}\n\n\
 ## Task (`{}` — {})\n{}\n\n\
 ## Verification Criteria\n{criteria}\n\n\
-## Candidate Deliverable\n{}\n\n\
+## What The Worker Says It Did\n{}\n\n\
+## What Was Really Changed\n{changes}\n\n\
+You are in the folder where the work was done. Judge the work itself, not only what the worker says about it: read the files, and run the tests if there are any. Change nothing.\n\n\
 Respond ONLY with the JSON CriticVerdict object.",
         task.key,
         task.title,

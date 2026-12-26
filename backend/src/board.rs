@@ -629,6 +629,7 @@ impl BoardEngine {
                     model_override: agent.model_override.clone(),
                     working_dir: agent.working_dir.clone().or_else(|| b.working_dir.clone()),
                     use_worktree: agent.use_worktree,
+                    in_worktree: false,
                     resume_session_id: agent.session_id.clone(),
                     resume_provider: agent.last_provider.clone(),
                     fresh_prompt,

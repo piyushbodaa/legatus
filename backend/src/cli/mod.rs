@@ -5,9 +5,9 @@ mod follow;
 mod print;
 
 use crate::army::{Army, Formation, Standing};
-use crate::config::LegatusConfig;
+use crate::config::{LegatusConfig, project_of};
 use crate::models::{CreateMissionRequest, MissionStatus, SwarmEvent, SwarmEventKind, Topology};
-use crate::orchestrator::OrchestratorEngine;
+use crate::orchestrator::{OrchestratorEngine, worktree};
 use crate::providers::ProviderRegistry;
 use crate::router::{ModelRouter, ProviderRuntimeStatus};
 use crate::router::circuit_breaker::{CircuitSnapshot, CircuitState};
@@ -38,7 +38,7 @@ pub struct Cli {
     #[arg(short = 'C', long, global = true, value_name = "FOLDER")]
     pub dir: Option<PathBuf>,
 
-    /// Settings to use [default: ./legatus.toml, then ~/.config/legatus/legatus.toml]
+    /// Settings to use [default: the project's legatus.toml, then ~/.config/legatus/legatus.toml]
     #[arg(short, long, global = true, env = "LEGATUS_CONFIG", value_name = "FILE")]
     pub config: Option<PathBuf>,
 
@@ -55,7 +55,36 @@ fn whole_order(text: &str) -> Result<String, String> {
     if text.trim().contains(char::is_whitespace) {
         return Ok(text.trim().to_string());
     }
-    Err("there is no such command. An order has more than one word, and goes in quotes".into())
+    let near = <Cli as clap::CommandFactory>::command()
+        .get_subcommands()
+        .filter(|c| !c.is_hide_set())
+        .map(|c| (distance(text.trim(), c.get_name()), c.get_name().to_string()))
+        .min();
+    Err(match near.filter(|(far, name)| *far <= 2 && *far < name.len() / 2 + 1) {
+        Some((_, name)) => format!("there is no such command. Did you mean `legatus {name}`?"),
+        None => "there is no such command. An order has more than one word, and goes in quotes".into(),
+    })
+}
+
+/// How many letters have to be added, left out, changed or swapped to get from one word to
+/// the other.
+fn distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.to_lowercase().chars().collect(), b.chars().collect());
+    let mut d = vec![vec![0; b.len() + 1]; a.len() + 1];
+    for i in 0..=a.len() {
+        for j in 0..=b.len() {
+            d[i][j] = if i == 0 || j == 0 {
+                i + j
+            } else {
+                let changed = d[i - 1][j - 1] + usize::from(a[i - 1] != b[j - 1]);
+                changed.min(d[i - 1][j] + 1).min(d[i][j - 1] + 1)
+            };
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    d[a.len()][b.len()]
 }
 
 #[derive(Debug, Subcommand)]
@@ -67,7 +96,7 @@ pub enum Command {
         /// How the agents work together
         #[arg(short, long, value_enum, default_value_t)]
         formation: Formation,
-        /// Go on from an earlier campaign: its id, or `last`
+        /// Go on from an earlier campaign: its id, or `last` for the latest of this project
         #[arg(long, value_name = "CAMPAIGN")]
         after: Option<String>,
         /// How many agents a wedge has [default: one for each cohort, but at least 3]
@@ -210,6 +239,9 @@ pub struct How {
     /// Give each agent a git worktree of its own
     #[arg(long, alias = "worktree")]
     pub worktrees: bool,
+    /// Stop an agent that gives no sign of life for this long [default: 30]
+    #[arg(long, value_name = "MINUTES", value_parser = clap::value_parser!(u64).range(1..=10_080))]
+    pub timeout: Option<u64>,
     /// Print nothing but the whole result, as JSON
     #[arg(long)]
     pub json: bool,
@@ -315,20 +347,17 @@ pub fn run_cli_sync(cli: Cli) -> Result<ExitCode> {
 }
 
 fn load_config_and_folder(cli: &Cli, drill: bool) -> Result<(LegatusConfig, PathBuf)> {
-    let mut config = if drill {
-        LegatusConfig::drill()
-    } else {
-        LegatusConfig::load(cli.config.as_deref())?
-    };
-    if let Some(db) = cli.db.clone().filter(|_| !drill) {
-        config.storage.database_path = db;
-    }
     let folder = match &cli.dir {
         Some(dir) => dir
             .canonicalize()
             .with_context(|| format!("there is no folder {}", dir.display()))?,
         None => std::env::current_dir().context("the current folder is gone")?,
     };
+    let mut config =
+        if drill { LegatusConfig::drill() } else { LegatusConfig::load(cli.config.as_deref(), &folder)? };
+    if let Some(db) = cli.db.clone().filter(|_| !drill) {
+        config.storage.database_path = db;
+    }
     Ok((config, folder))
 }
 
@@ -346,19 +375,20 @@ fn run_sync_command(cli: Cli) -> Result<ExitCode> {
             if json {
                 return print::json(&campaigns);
             }
-            print::campaigns(&campaigns);
+            print::campaigns(&campaigns, &folder);
             Ok(ExitCode::SUCCESS)
         }
         Command::Report { campaign, full } => {
-            let (id, is_board) = find_on(&store, &campaign)?;
+            let (id, is_board) = find_on(&store, &campaign, &folder)?;
             let army = Arc::new(Army::from_config_only(&config));
             follow::report_sync(&store, army, &id, is_board, full)
         }
-        Command::Recall { campaign } => recall_on(&store, campaign.as_deref()),
+        Command::Recall { campaign } => recall_on(&store, &config, campaign.as_deref(), &folder),
         Command::Muster { json: true } => {
             let registry = ProviderRegistry::from_config(&config);
             let statuses = registry.statuses();
             let router_routes = ModelRouter::route_summaries_from_config(&config, &statuses);
+            let statuses_seen = statuses.clone();
             let runtime_statuses: Vec<ProviderRuntimeStatus> = statuses
                 .into_iter()
                 .map(|status| ProviderRuntimeStatus {
@@ -372,7 +402,9 @@ fn run_sync_command(cli: Cli) -> Result<ExitCode> {
                     },
                 })
                 .collect();
+            let signed_in = print::sign_ins_sync(&Army::muster(&config, &statuses_seen))?;
             print::json(&serde_json::json!({
+                "signed_in": signed_in,
                 "database": config.storage.database_path,
                 "providers": runtime_statuses,
                 "routes": router_routes,
@@ -383,13 +415,13 @@ fn run_sync_command(cli: Cli) -> Result<ExitCode> {
             let registry = ProviderRegistry::from_config(&config);
             let statuses = registry.statuses();
             let army = Army::muster(&config, &statuses);
-            print::muster_sync(&store, &config, &army, &statuses, cli.config.as_deref())?;
+            print::muster_sync(&store, &config, &army, &statuses, cli.config.as_deref(), &folder)?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Board { action } => board::run_sync(&store, &config, action, named_folder),
+        Command::Board { action } => board::run_sync(&store, &config, action, named_folder, &folder),
         Command::Missions { limit, json: true } => print::json(&store.list_missions(limit, 0)?),
         Command::Missions { limit, json: false } => {
-            print::campaigns(&store.list_campaigns(limit)?);
+            print::campaigns(&store.list_campaigns(limit)?, &folder);
             Ok(ExitCode::SUCCESS)
         }
         Command::Inspect { mission_id, json } => {
@@ -480,7 +512,7 @@ fn init(output: &Path, force: bool) -> Result<ExitCode> {
         file.write_all(contents.as_bytes())
             .with_context(|| format!("cannot write {}", output.display()))?;
     }
-    println!("Wrote {}. Everything in it is optional.", output.display());
+    print::line(format!("Wrote {}. Everything in it is optional.", output.display()));
     Ok(ExitCode::SUCCESS)
 }
 
@@ -511,7 +543,7 @@ impl Session {
         let open = match cli.command {
             Some(Command::Open { campaign }) => Some(self.find(&campaign)?),
             Some(Command::Ui { board: Some(board), .. } | Command::Board { action: BoardCommand::Watch { board_id: board } }) => {
-                Some((self.engine.store.resolve_board(&board)?, true))
+                Some((board::find_board(&self.engine.store, &board, &self.folder)?, true))
             }
             Some(Command::Drill { order: given }) => {
                 order = given;
@@ -528,9 +560,12 @@ impl Session {
         match command {
             Command::Order { order, formation, after, size, rounds, how } => {
                 let army = self.army();
-                let json = how.json;
+                let (json, timeout) = (how.json, how.timeout);
                 let standing = terms(&army, formation, how, true)?;
                 if formation == Formation::Open {
+                    if timeout.is_some() {
+                        bail!("open order takes its limit from the settings: `default_task_timeout_secs`");
+                    }
                     if after.is_some() {
                         bail!("a campaign in open order goes on with `legatus board post`");
                     }
@@ -543,6 +578,7 @@ impl Session {
                 let mut request = standing.mission(&army, &order, Some(self.folder()));
                 request.swarm_size = size.or(request.swarm_size);
                 request.council_rounds = rounds;
+                request.task_timeout_secs = timeout.map(|m| m * 60);
                 if let Some(earlier) = after {
                     let (id, is_board) = self.find(&earlier)?;
                     if is_board {
@@ -551,6 +587,10 @@ impl Session {
                     let latest = self.engine.store.latest_campaign_mission_id(&id)?;
                     request.working_dir = self.named_folder();
                     request = self.engine.follow_up(&latest, request)?;
+                    let place = request.working_dir.as_deref().map(Path::new);
+                    if let Some(place) = place.filter(|p| !json && project_of(p) != project_of(&self.folder)) {
+                        eprintln!("This goes on where that campaign was, in {}. `-C .` keeps it here.", place.display());
+                    }
                 }
                 follow::mission(&self.engine, army, request, json).await
             }
@@ -558,7 +598,7 @@ impl Session {
                 let army = self.army();
                 let json = how.json;
                 let has_with = !how.with.is_empty();
-                let (tribune, worktrees) = (how.tribune, how.worktrees);
+                let (tribune, worktrees, timeout) = (how.tribune, how.worktrees, how.timeout);
                 let mut standing = terms(&army, Formation::Legion, how, has_with)?;
                 let mut request = tui::feed::march_request(&army, &standing, &file, None)?;
                 // When `--with` is given on an object-format plan file, apply the chosen cohort routes.
@@ -573,6 +613,7 @@ impl Session {
                 request.commander_route = commander.or(request.commander_route);
                 request.max_concurrency = concurrency.or(request.max_concurrency);
                 request.enable_critic |= tribune;
+                request.task_timeout_secs = timeout.map(|m| m * 60).or(request.task_timeout_secs);
                 request.use_worktree = worktrees.then_some(true).or(request.use_worktree);
                 follow::mission(&self.engine, army, request, json).await
             }
@@ -581,7 +622,7 @@ impl Session {
                 if json {
                     return print::json(&campaigns);
                 }
-                print::campaigns(&campaigns);
+                print::campaigns(&campaigns, &self.folder);
                 Ok(ExitCode::SUCCESS)
             }
             Command::Report { campaign, full } => {
@@ -594,6 +635,7 @@ impl Session {
                 let raw_statuses: Vec<_> =
                     provider_statuses.iter().map(|s| s.status.clone()).collect();
                 print::json(&serde_json::json!({
+                    "signed_in": print::sign_ins(&self.army()).await,
                     "database": self.engine.config.storage.database_path,
                     "providers": provider_statuses,
                     "routes": self.engine.router.route_summaries_from_statuses(&raw_statuses),
@@ -601,24 +643,24 @@ impl Session {
                 }))
             }
             Command::Muster { json: false } => {
-                print::muster(&self.engine, &self.army(), cli.config.as_deref()).await?;
+                print::muster(&self.engine, &self.army(), cli.config.as_deref(), &self.folder).await?;
                 Ok(ExitCode::SUCCESS)
             }
             Command::Board { action } => {
                 let army = self.army();
-                board::run(&self.engine, army, action, self.named_folder()).await
+                board::run(&self.engine, army, action, self.named_folder(), &self.folder).await
             }
 
             Command::Run { objective, with, critic_route, dynamic_spawn } => {
                 let json = with.json;
-                let mut request = with.request(objective, Topology::Legion, self.named_folder());
+                let mut request = with.request(objective, Topology::Legion, Some(self.folder()));
                 request.critic_route = critic_route;
                 request.allow_dynamic_spawning = dynamic_spawn;
                 follow::mission(&self.engine, self.army(), request, json).await
             }
             Command::Swarm { objective, size, with } => {
                 let json = with.json;
-                let mut request = with.request(objective, Topology::Swarm, self.named_folder());
+                let mut request = with.request(objective, Topology::Swarm, Some(self.folder()));
                 let most = self.engine.config.orchestrator.max_global_concurrency;
                 request.max_concurrency = request.max_concurrency.or(Some(size.min(most)));
                 request.swarm_size = Some(size);
@@ -626,14 +668,14 @@ impl Session {
             }
             Command::Council { objective, rounds, with } => {
                 let json = with.json;
-                let mut request = with.request(objective, Topology::Council, self.named_folder());
+                let mut request = with.request(objective, Topology::Council, Some(self.folder()));
                 request.max_concurrency = request.max_concurrency.or(Some(6));
                 request.council_rounds = Some(rounds);
                 follow::mission(&self.engine, self.army(), request, json).await
             }
             Command::Missions { limit, json: true } => print::json(&self.engine.store.list_missions(limit, 0)?),
             Command::Missions { limit, json: false } => {
-                print::campaigns(&self.engine.store.list_campaigns(limit)?);
+                print::campaigns(&self.engine.store.list_campaigns(limit)?, &self.folder);
                 Ok(ExitCode::SUCCESS)
             }
             Command::Inspect { mission_id, json } => {
@@ -650,9 +692,9 @@ impl Session {
         }
     }
 
-    /// Find a campaign by the beginning of its id, or the latest one.
+    /// Find a campaign by the beginning of its id, or the latest one of this project.
     fn find(&self, id: &str) -> Result<(String, bool)> {
-        find_on(&self.engine.store, id)
+        find_on(&self.engine.store, id, &self.folder)
     }
 
     fn recall(&self, id: Option<&str>) -> Result<ExitCode> {
@@ -666,19 +708,19 @@ impl Session {
                 } else {
                     store.get_mission(&resolved)?.title
                 };
-                println!("{title} is not running.");
+                print::line(format!("{title} is not running."));
                 return Ok(ExitCode::SUCCESS);
             };
             active
         } else {
             match running.as_slice() {
                 [] => {
-                    println!("Nothing is running.");
+                    print::line("Nothing is running.");
                     return Ok(ExitCode::SUCCESS);
                 }
                 [one] => one,
                 several => {
-                    print::campaigns(several);
+                    print::campaigns(several, &self.folder);
                     bail!("more than one campaign is running. Say which one to recall");
                 }
             }
@@ -688,18 +730,23 @@ impl Session {
         } else {
             self.engine.cancel_mission(&campaign.latest)?;
         }
-        println!("Recalled {}.", campaign.title);
+        print::line(format!("Recalled {}.", campaign.title));
+        if !campaign.is_board {
+            say_what_is_left(store, &self.engine.config, &campaign.latest)?;
+        }
         Ok(ExitCode::SUCCESS)
     }
 }
 
-/// Find a campaign by the beginning of its id, or the latest one, without decoding full rows.
-fn find_on(store: &Store, id: &str) -> Result<(String, bool)> {
+/// Find a campaign by the beginning of its id, or the latest one of the project a folder is in.
+fn find_on(store: &Store, id: &str, folder: &Path) -> Result<(String, bool)> {
     if id == "last" {
-        let latest: Option<CampaignSummary> = store.list_campaigns(1)?.pop();
-        return latest
-            .map(|c| (c.id, c.is_board))
-            .ok_or_else(|| anyhow!("there are no campaigns yet"));
+        let all = store.list_campaigns(usize::MAX)?;
+        return match latest_here(&all, folder) {
+            Some(c) => Ok((c.id.clone(), c.is_board)),
+            None if all.is_empty() => bail!("there are no campaigns yet"),
+            None => bail!("there are no campaigns in this project yet. `legatus campaigns` lists those from elsewhere"),
+        };
     }
     let mission_res = store.resolve_mission_and_campaign(id);
     let board_res = store.resolve_board(id);
@@ -713,10 +760,27 @@ fn find_on(store: &Store, id: &str) -> Result<(String, bool)> {
     }
 }
 
-fn recall_on(store: &Store, id: Option<&str>) -> Result<ExitCode> {
+/// The latest campaign of the project a folder is in, or else one that has no folder.
+fn latest_here<'a>(all: &'a [CampaignSummary], folder: &Path) -> Option<&'a CampaignSummary> {
+    let project = project_of(folder);
+    let ours = |c: &&CampaignSummary| c.working_dir.as_deref().is_some_and(|f| project_of(Path::new(f)) == project);
+    all.iter().find(ours).or_else(|| all.iter().find(|c| c.working_dir.is_none()))
+}
+
+/// Say where the work is that was done before a campaign was recalled.
+fn say_what_is_left(store: &Store, config: &LegatusConfig, mission: &str) -> Result<()> {
+    let home = worktree::home(&config.storage.database_path);
+    let left = worktree::where_it_is(&home, &store.get_mission(mission)?, &store.list_tasks(mission)?);
+    if !left.is_empty() {
+        print::line(left);
+    }
+    Ok(())
+}
+
+fn recall_on(store: &Store, config: &LegatusConfig, id: Option<&str>, folder: &Path) -> Result<ExitCode> {
     let running = store.running_campaigns()?;
     let campaign = if let Some(id) = id {
-        let (resolved, is_board) = find_on(store, id)?;
+        let (resolved, is_board) = find_on(store, id, folder)?;
         let Some(active) = running
             .iter()
             .find(|c| c.id == resolved && c.is_board == is_board)
@@ -726,19 +790,19 @@ fn recall_on(store: &Store, id: Option<&str>) -> Result<ExitCode> {
             } else {
                 store.get_mission(&resolved)?.title
             };
-            println!("{title} is not running.");
+            print::line(format!("{title} is not running."));
             return Ok(ExitCode::SUCCESS);
         };
         active
     } else {
         match running.as_slice() {
             [] => {
-                println!("Nothing is running.");
+                print::line("Nothing is running.");
                 return Ok(ExitCode::SUCCESS);
             }
             [one] => one,
             several => {
-                print::campaigns(several);
+                print::campaigns(several, folder);
                 bail!("more than one campaign is running. Say which one to recall");
             }
         }
@@ -758,7 +822,10 @@ fn recall_on(store: &Store, id: Option<&str>) -> Result<ExitCode> {
             Some("cancelled by operator"),
         )?;
     }
-    println!("Recalled {}.", campaign.title);
+    print::line(format!("Recalled {}.", campaign.title));
+    if !campaign.is_board {
+        say_what_is_left(store, config, &campaign.latest)?;
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -818,7 +885,9 @@ mod tests {
     #[test]
     fn an_order_has_more_than_one_word() {
         assert_eq!(parse("legatus \"fix the login\"").unwrap().order.as_deref(), Some("fix the login"));
-        assert!(parse("legatus statsu").unwrap_err().to_string().contains("there is no such command"));
+        assert!(parse("legatus refactor").unwrap_err().to_string().contains("there is no such command. An order"));
+        assert!(parse("legatus campaings").unwrap_err().to_string().contains("Did you mean `legatus campaigns`?"));
+        assert!(parse("legatus opne").unwrap_err().to_string().contains("Did you mean `legatus open`?"));
         assert!(parse("legatus").unwrap().is_interface());
         assert!(!parse("legatus campaigns").unwrap().is_interface());
     }

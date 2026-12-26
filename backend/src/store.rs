@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Increment whenever tables, indexes, or triggers change so existing databases migrate once on open.
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
 
 /// Flush buffered non-milestone telemetry events once this many accumulate or this much time passes.
 const EVENT_BATCH_LIMIT: usize = 64;
@@ -477,8 +477,9 @@ impl Store {
                     ON missions(COALESCE(completed_at, started_at, created_at) DESC, ({CAMPAIGN_ID}));
 
                 -- Startup recovery and recall only need the small set of unfinished work.
-                CREATE INDEX IF NOT EXISTS idx_missions_open ON missions(id)
-                    WHERE status NOT IN ('completed', 'failed', 'cancelled');
+                DROP INDEX IF EXISTS idx_missions_open;
+                CREATE INDEX idx_missions_open ON missions(id)
+                    WHERE status NOT IN ('completed', 'partial', 'failed', 'cancelled');
                 CREATE INDEX IF NOT EXISTS idx_tasks_open ON tasks(mission_id)
                     WHERE status NOT IN ('completed', 'failed', 'skipped', 'cancelled');
                 CREATE INDEX IF NOT EXISTS idx_board_agents_working ON board_agents(board_id)
@@ -725,6 +726,11 @@ impl Store {
         Ok(())
     }
 
+    /// A number that changes when another process writes to the records, and only then.
+    pub fn changes_elsewhere(&self) -> Result<i64> {
+        Ok(self.inner.conn.lock().query_row("PRAGMA data_version", [], |r| r.get(0))?)
+    }
+
     /// Queue an event for group-commit persistence. Durable milestones and full batches
     /// commit immediately in one SQLite transaction.
     pub fn queue_event(&self, event: SwarmEvent) -> Result<()> {
@@ -889,7 +895,7 @@ impl Store {
                     FROM missions m
                     WHERE {CAMPAIGN_ID} IN (
                         SELECT {CAMPAIGN_ID} FROM missions
-                        WHERE status NOT IN ('completed', 'failed', 'cancelled')
+                        WHERE status NOT IN ('completed', 'partial', 'failed', 'cancelled')
                     )
                     ORDER BY m.created_at DESC, m.rowid DESC
                     "#
@@ -1115,7 +1121,7 @@ impl Store {
                 error = COALESCE(?3, error),
                 started_at = COALESCE(started_at, ?4),
                 completed_at = COALESCE(?5, completed_at)
-            WHERE id = ?6 AND status NOT IN ('completed', 'failed', 'cancelled')
+            WHERE id = ?6 AND status NOT IN ('completed', 'partial', 'failed', 'cancelled')
             "#,
         )?;
         stmt.execute(params![
@@ -2518,7 +2524,7 @@ fn resolve_id_on(conn: &Connection, table: &str, newest: &str, prefix: &str) -> 
 fn close_unfinished_work(conn: &Connection) -> Result<()> {
     let any_open: i32 = conn.query_row(
         "SELECT
-            EXISTS(SELECT 1 FROM missions WHERE status NOT IN ('completed', 'failed', 'cancelled'))
+            EXISTS(SELECT 1 FROM missions WHERE status NOT IN ('completed', 'partial', 'failed', 'cancelled'))
             OR EXISTS(SELECT 1 FROM tasks WHERE status NOT IN ('completed', 'failed', 'skipped', 'cancelled'))
             OR EXISTS(SELECT 1 FROM board_agents WHERE state = 'working')",
         [],
@@ -2532,7 +2538,7 @@ fn close_unfinished_work(conn: &Connection) -> Result<()> {
     let res = (|| -> rusqlite::Result<()> {
         conn.execute(
             "UPDATE missions SET status = 'cancelled', error = ?1, completed_at = ?2
-             WHERE status NOT IN ('completed', 'failed', 'cancelled')",
+             WHERE status NOT IN ('completed', 'partial', 'failed', 'cancelled')",
             params![CLOSED, now],
         )?;
         conn.execute(
@@ -2655,6 +2661,7 @@ fn upsert_task_on(
             ?28, ?29, ?30
         )
         ON CONFLICT(id) DO UPDATE SET
+            working_dir = excluded.working_dir,
             status = excluded.status,
             attempts = excluded.attempts,
             revisions = excluded.revisions,

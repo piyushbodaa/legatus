@@ -48,7 +48,7 @@ Everything also works without the full screen:
 ```sh
 legatus order "Find out why the login test is flaky, and fix it"
 legatus order "Review the last commit" --formation wedge --with claude,codex
-legatus order "Write the release notes" --after last > notes.md
+legatus order "Write the release notes" --after last > notes.md   # the latest of this project
 legatus campaigns      # what has been done so far
 legatus report last    # read a report again
 legatus muster         # which agent CLIs are ready
@@ -90,7 +90,7 @@ Two more ideas come from the same place:
 
 - **Agent CLIs:** Claude Code (`claude`), Codex (`codex`), Grok Build (`grok`), Antigravity (`agy`), Muse Code (`muse`), Hermes Agent (`hermes`) and OpenCode (`opencode`). Legatus starts the real program with your own sign-in, and never touches your credentials. Any other command that takes a prompt and prints an answer can be added in the settings.
 
-Agents work in the folder where you start Legatus, with nobody there to answer their questions. What they may do without asking is up to the settings for each CLI. As they come, agents may edit files and run commands, within the limits of each CLI's own automatic mode. So start from a clean branch, or give each agent a git worktree of its own with `/worktrees`. What they change then stays there until you merge it.
+Agents work in the folder where you start Legatus, with nobody there to answer their questions. What they may do without asking is up to the settings for each CLI. As they come, agents may edit files and run commands, within the limits of each CLI's own automatic mode. So start from a clean branch, or give each agent a git worktree of its own with `/worktrees`. Each part then starts with the changes of the parts it needs, and the report names the branch that has everything, for you to merge. Worktrees start from your last commit, so commit first what the agents should see.
 
 ## What is here
 

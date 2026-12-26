@@ -55,13 +55,15 @@ pub enum MissionStatus {
     Running,
     Synthesizing,
     Completed,
+    /// There is a report, but some of the work was not done. `error` says what.
+    Partial,
     Failed,
     Cancelled,
 }
 
 impl MissionStatus {
     pub fn is_terminal(&self) -> bool {
-        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+        matches!(self, Self::Completed | Self::Partial | Self::Failed | Self::Cancelled)
     }
 
     pub fn as_str(&self) -> &'static str {
@@ -71,6 +73,7 @@ impl MissionStatus {
             Self::Running => "running",
             Self::Synthesizing => "synthesizing",
             Self::Completed => "completed",
+            Self::Partial => "partial",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
         }
@@ -83,6 +86,7 @@ impl MissionStatus {
             "running" => Self::Running,
             "synthesizing" => Self::Synthesizing,
             "completed" => Self::Completed,
+            "partial" => Self::Partial,
             "failed" => Self::Failed,
             "cancelled" => Self::Cancelled,
             _ => Self::Pending,

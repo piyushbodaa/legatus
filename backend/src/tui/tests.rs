@@ -540,3 +540,34 @@ async fn saved_legacy_budget_warns_and_requires_confirmation_before_sending() {
     stage.until("order is done", is_done).await;
     stage.engine.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn orders_that_waited_come_back_and_old_campaigns_are_no_news() {
+    use crate::models::{SwarmEvent, SwarmEventKind};
+    let mut stage = Stage::open(0);
+    stage.order("Do the first thing");
+    stage.until("the order is done", |app| app.campaign.as_ref().is_some_and(|c| c.phase == Phase::Done)).await;
+    let (id, mission) = {
+        let campaign = stage.app.campaign.as_ref().unwrap();
+        (campaign.id.clone(), campaign.mission.clone())
+    };
+
+    // Read again because another process wrote something: it was over long ago.
+    let fresh = super::feed::read_campaign_for_report(&stage.engine.store, stage.app.army.clone(), &id, false).unwrap();
+    stage.app.finished_missions.clear();
+    stage.app.actions.clear();
+    stage.app.handle(Msg::Input(Event::FocusLost));
+    stage.app.handle(Msg::Opened(stage.app.open_seq, Box::new(fresh)));
+    assert!(!stage.app.actions.iter().any(|a| matches!(a, Action::Notify(_))));
+
+    // Two orders wait for one that ends half done.
+    let waiting = ["Second", "Third"].map(|o| (o.to_string(), stage.app.standing.clone()));
+    stage.app.queue.insert(id.clone(), waiting.to_vec());
+    let mut partly = stage.engine.store.get_mission(&mission).unwrap();
+    partly.status = MissionStatus::Partial;
+    let event = SwarmEvent::new(&mission, SwarmEventKind::MissionCompleted, "partly done");
+    stage.app.handle(Msg::Event(Box::new((event, super::model::Extra::Mission(Box::new(partly))))));
+    assert_eq!(stage.app.editor.text(), "Second\n\nThird");
+    assert!(!stage.app.queue.contains_key(&id));
+    stage.engine.shutdown().await;
+}
