@@ -476,6 +476,9 @@ async fn test_explicit_dag_with_critic_revision_loop() {
         .expect("build_core exists");
     assert_eq!(build_task.status, TaskStatus::Completed);
     assert_eq!(build_task.revisions, 1, "critic should trigger 1 revision");
+    assert_eq!(detail.messages.iter().filter(|m| m.sender == "build_core").count(), 1);
+    let artifact = detail.blackboard.iter().find(|e| e.key == "artifact_build_core").unwrap();
+    assert_eq!(artifact.version, 1, "only the approved revision publishes its notes");
     assert!(
         build_task
             .output

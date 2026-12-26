@@ -236,11 +236,15 @@ impl Army {
 
     /// The cohorts an order goes to: the ones named, or else every agent CLI that is ready.
     pub fn chosen(&self, ids: &[String]) -> Vec<&Cohort> {
-        let named: Vec<&Cohort> = self
-            .cohorts
-            .iter()
-            .filter(|c| c.ready && ids.contains(&c.id))
-            .collect();
+        // Selection order decides who leads, including the first @mention on a board.
+        let mut named: Vec<&Cohort> = Vec::new();
+        for id in ids {
+            if !named.iter().any(|c| c.id == *id)
+                && let Some(cohort) = self.cohorts.iter().find(|c| c.ready && c.id == *id)
+            {
+                named.push(cohort);
+            }
+        }
         if !named.is_empty() {
             return named;
         }
@@ -415,6 +419,14 @@ mod tests {
         assert_eq!(all.worker_route.as_deref(), Some("claude-cli,codex-cli,grok-cli"));
         assert_eq!(all.commander_route.as_deref(), Some("claude-cli-opus>codex-cli-high>grok-cli"));
         assert_eq!(all.critic_route.as_deref(), Some("codex-cli-high>grok-cli>claude-cli-opus"));
+
+        standing.cohorts = vec!["codex".into(), "claude".into(), "codex".into()];
+        let chosen = standing.mission(&army, "Fix the build", None);
+        assert_eq!(chosen.commander_route.as_deref(), Some("codex-cli-high>claude-cli-opus"));
+        assert_eq!(chosen.critic_route.as_deref(), Some("claude-cli-opus>codex-cli-high"));
+        let board = standing.board(&army, "Fix the build", None);
+        assert_eq!(board.initial_message.as_deref(), Some("@codex Fix the build"));
+        assert_eq!(board.agents.len(), 2);
 
         standing.cohorts = vec!["codex".into()];
         let one = standing.mission(&army, "Fix the build", None);

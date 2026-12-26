@@ -75,6 +75,8 @@ impl Feed {
         feed.runtime.spawn(async move {
             loop {
                 let msg = match events.recv().await {
+                    // Live text and thinking signals never need a database lookup.
+                    Ok(event) if event.kind.is_live_only() => Msg::Event(Box::new((event, Extra::None))),
                     Ok(event) => {
                         let fetcher = listener.clone();
                         match tokio::task::spawn_blocking(move || {

@@ -308,7 +308,7 @@ impl ModelRouter {
             };
 
             // Retry transient errors on the selected provider before failing over to next candidate.
-            let attempts = max_retries + 1;
+            let attempts = max_retries.saturating_add(1);
             for attempt in 1..=attempts {
                 if req.cancel.is_cancelled() {
                     return Err(LegatusError::Cancelled(format!(
@@ -317,21 +317,21 @@ impl ModelRouter {
                     )));
                 }
 
-                // Acquire global + per-provider concurrency permits, respecting cancellation.
-                let _global_permit = tokio::select! {
-                    _ = req.cancel.cancelled() => {
-                        return Err(LegatusError::Cancelled(format!("agent '{}' cancelled while queued", req.agent_name)));
-                    }
-                    p = self.global_semaphore.clone().acquire_owned() => {
-                        p.map_err(|_| LegatusError::Internal("global semaphore closed".into()))?
-                    }
-                };
-                let _provider_permit = tokio::select! {
+                // A queue for one busy provider must leave other providers free to run.
+                let provider_permit = tokio::select! {
                     _ = req.cancel.cancelled() => {
                         return Err(LegatusError::Cancelled(format!("agent '{}' cancelled while queued on {}", req.agent_name, provider_name)));
                     }
-                    p = rt.semaphore.clone().acquire_owned() => {
+                    p = rt.semaphore.acquire() => {
                         p.map_err(|_| LegatusError::Internal("provider semaphore closed".into()))?
+                    }
+                };
+                let global_permit = tokio::select! {
+                    _ = req.cancel.cancelled() => {
+                        return Err(LegatusError::Cancelled(format!("agent '{}' cancelled while queued", req.agent_name)));
+                    }
+                    p = self.global_semaphore.acquire() => {
+                        p.map_err(|_| LegatusError::Internal("global semaphore closed".into()))?
                     }
                 };
 
@@ -351,7 +351,7 @@ impl ModelRouter {
                 }
                 self.events.emit(assigned);
 
-                let _in_flight = InFlightGuard::new(&rt.in_flight);
+                let in_flight = InFlightGuard::new(&rt.in_flight);
                 let outcome = if timeout_secs > 0 {
                     // Use a child cancel token so timeouts ask the CLI to stop gracefully first.
                     let mut timed_req = req.clone();
@@ -370,7 +370,8 @@ impl ModelRouter {
                 } else {
                     reg.backend.execute(req.clone()).await
                 };
-                drop(_in_flight);
+                // Retry backoff consumes no execution capacity.
+                drop((in_flight, global_permit, provider_permit));
                 if outcome.is_err()
                     && let Some(sink) = &req.stream_sink
                 {
@@ -430,5 +431,35 @@ impl ModelRouter {
         }
 
         Err(last_err.unwrap_or_else(|| LegatusError::NoAvailableProvider(route_spec.to_string())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::orchestrator::OrchestratorEngine;
+    use std::task::{Context, Waker};
+
+    #[tokio::test]
+    async fn waiting_for_a_provider_or_retry_does_not_reserve_global_capacity() {
+        let mut config = LegatusConfig::mock_only(":memory:");
+        config.orchestrator.max_global_concurrency = 1;
+        config.providers.get_mut("mock").unwrap().max_concurrency = 1;
+        let router = OrchestratorEngine::new(config).unwrap().router;
+        let provider = &router.runtimes["mock"];
+        let check = |prompt: &str, available| {
+            let req = BackendRequest { prompt: prompt.into(), ..Default::default() };
+            let mut attempt = std::pin::pin!(router.execute("mission", None, "mock", req, 0));
+            // Poll to the first wait without depending on the wall-clock backoff.
+            assert!(attempt.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+            assert_eq!(router.global_semaphore.available_permits(), 1);
+            assert_eq!(provider.semaphore.available_permits(), available);
+        };
+
+        let busy = provider.semaphore.try_acquire().unwrap();
+        check("queued", 0);
+        drop(busy);
+        check("[MOCK_FAIL_ALWAYS]", 1);
+        assert_eq!(provider.breaker.snapshot().total_failures, 1);
     }
 }

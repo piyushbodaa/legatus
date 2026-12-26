@@ -181,10 +181,11 @@ pub fn synthesizer_user_prompt(
     let mut prompt = format!("## Mission Objective\n{objective}\n\n## Completed Legion Deliverables\n");
     for t in tasks {
         let status = t.status.as_str();
+        // A failed review leaves the draft on record, but it is not a deliverable.
         let body = t
-            .output
+            .error
             .as_deref()
-            .or(t.error.as_deref())
+            .or(t.output.as_deref())
             .unwrap_or("(no output)");
         prompt.push_str(&format!(
             "### [{}] {} (role: {}, status: {}, provider: {})\n{}\n\n",

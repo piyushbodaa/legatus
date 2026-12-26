@@ -422,7 +422,7 @@ impl Session {
                     if is_board {
                         bail!("that campaign is in open order. It goes on with `legatus board post`");
                     }
-                    let latest = self.engine.store.campaign_missions(&id)?.pop().map_or(id, |m| m.id);
+                    let latest = self.engine.store.latest_campaign_mission_id(&id)?;
                     request.working_dir = self.named_folder();
                     request = self.engine.follow_up(&latest, request)?;
                 }
@@ -433,16 +433,15 @@ impl Session {
                 let json = how.json;
                 let has_with = !how.with.is_empty();
                 let (tribune, worktrees) = (how.tribune, how.worktrees);
-                let standing = terms(&army, Formation::Legion, how, has_with)?;
+                let mut standing = terms(&army, Formation::Legion, how, has_with)?;
                 let mut request = tui::feed::march_request(&army, &standing, &file, None)?;
                 // When `--with` is given on an object-format plan file, apply the chosen cohort routes.
                 if has_with {
+                    standing.tribune |= request.enable_critic;
                     let chosen = standing.mission(&army, &request.objective, None);
                     request.worker_route = chosen.worker_route.or(request.worker_route);
                     request.commander_route = chosen.commander_route.or(request.commander_route);
-                    if tribune || request.enable_critic {
-                        request.critic_route = chosen.critic_route.or(request.critic_route);
-                    }
+                    request.critic_route = chosen.critic_route.or(request.critic_route);
                 }
                 request.working_dir = self.named_folder().or(request.working_dir).or_else(|| Some(self.folder()));
                 request.commander_route = commander.or(request.commander_route);
@@ -542,47 +541,31 @@ impl Session {
     }
 
     fn recall(&self, id: Option<&str>) -> Result<ExitCode> {
-        if let Some(id) = id {
+        let store = &self.engine.store;
+        let running = store.running_campaigns()?;
+        let campaign = if let Some(id) = id {
             let (resolved, is_board) = self.find(id)?;
-            if is_board {
-                let board = self.engine.store.get_board(&resolved)?;
-                let busy = self
-                    .engine
-                    .store
-                    .list_board_agents(&resolved)?
-                    .iter()
-                    .any(|a| a.state == crate::models::BoardAgentState::Working);
-                if !busy {
-                    println!("{} is not running.", board.name);
+            let Some(active) = running.iter().find(|c| c.id == resolved && c.is_board == is_board) else {
+                let title = if is_board {
+                    store.get_board(&resolved)?.name
                 } else {
-                    self.engine.boards.stop_board(&resolved)?;
-                    println!("Recalled {}.", board.name);
-                }
-            } else {
-                let missions = self.engine.store.campaign_missions(&resolved)?;
-                let first_title = missions.first().map(|m| m.title.as_str()).unwrap_or(&resolved);
-                let latest = missions.last().ok_or_else(|| anyhow!("there is no campaign {resolved}"))?;
-                if latest.status.is_terminal() {
-                    println!("{first_title} is not running.");
-                } else {
-                    self.engine.cancel_mission(&latest.id)?;
-                    println!("Recalled {first_title}.");
-                }
-            }
-            return Ok(ExitCode::SUCCESS);
-        }
-
-        let all = self.engine.store.list_campaigns(500)?;
-        let running: Vec<&CampaignSummary> = all.iter().filter(|c| tui::is_running(c)).collect();
-        let campaign = match running.as_slice() {
-            [] => {
-                println!("Nothing is running.");
+                    store.get_mission(&resolved)?.title
+                };
+                println!("{title} is not running.");
                 return Ok(ExitCode::SUCCESS);
-            }
-            [one] => *one,
-            several => {
-                print::campaigns(&several.iter().map(|c| (*c).clone()).collect::<Vec<_>>());
-                bail!("more than one campaign is running. Say which one to recall");
+            };
+            active
+        } else {
+            match running.as_slice() {
+                [] => {
+                    println!("Nothing is running.");
+                    return Ok(ExitCode::SUCCESS);
+                }
+                [one] => one,
+                several => {
+                    print::campaigns(several);
+                    bail!("more than one campaign is running. Say which one to recall");
+                }
             }
         };
         if campaign.is_board {
@@ -607,6 +590,9 @@ fn terms(army: &Army, formation: Formation, how: How, require_agent: bool) -> Re
             bail!("{} is not ready. `legatus muster` shows who is", cohort.name);
         }
         cohorts.push(cohort.id.clone());
+    }
+    if !how.with.is_empty() && cohorts.is_empty() {
+        bail!("--with needs at least one cohort");
     }
     if require_agent && army.chosen(&cohorts).is_empty() {
         bail!("no agent CLI was found. Install one first, such as Claude Code or Codex");

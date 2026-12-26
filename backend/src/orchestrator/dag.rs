@@ -329,6 +329,24 @@ pub async fn execute_dag(
     Ok(ordered)
 }
 
+fn failed_review(ctx: &DagRunContext, mut task: TaskNode, status: TaskStatus, reason: String) -> TaskOutcome {
+    task.status = status;
+    task.error = Some(reason.clone());
+    task.completed_at = Some(Utc::now());
+    let _ = ctx.store.upsert_task(&task);
+    ctx.events.emit(
+        SwarmEvent::new(
+            &task.mission_id,
+            SwarmEventKind::TaskFailed,
+            format!("Task '{}' {} during review: {reason}", task.key, status.as_str()),
+        )
+        .with_task(&task.id)
+        .with_agent(&task.key)
+        .with_data(json!({ "error": reason })),
+    );
+    TaskOutcome { task, spawned: Vec::new() }
+}
+
 async fn run_single_task(
     mission: Mission,
     mut task: TaskNode,
@@ -354,16 +372,10 @@ async fn run_single_task(
     );
 
     let mut revision_feedback: Option<String> = None;
-    let mut spawned: Vec<TaskNodeSpec> = Vec::new();
-    let max_cycles = if mission.enable_critic {
-        mission.max_revisions + 1
-    } else {
-        1
-    };
+    let max_revisions = if mission.enable_critic { mission.max_revisions } else { 0 };
 
-    'cycles: for cycle in 0..max_cycles {
-        spawned.clear();
-        task.attempts += 1;
+    'cycles: for cycle in 0..=max_revisions {
+        task.attempts = task.attempts.saturating_add(1);
         if cycle > 0 {
             task.revisions += 1;
         }
@@ -448,14 +460,6 @@ async fn run_single_task(
                 };
                 let _ = ctx.store.insert_agent_run(&run_record);
 
-                // Apply any inline Blackboard / Peer Message directives emitted by the worker.
-                ctx.blackboard
-                    .extract_and_apply_directives(&mission.id, &task.key, &resp.content);
-
-                if ctx.allow_dynamic_spawning {
-                    spawned.extend(prompts::extract_spawned_tasks(&resp.content));
-                }
-
                 task.output = Some(resp.content.clone());
                 if mission.enable_critic {
                     ctx.events.emit(
@@ -464,13 +468,6 @@ async fn run_single_task(
                             .with_agent(&task.key)
                             .with_data(json!({ "for_review": true })),
                     );
-                }
-
-                // Optional Tribune/Critic verification gate
-                'review: {
-                    if !mission.enable_critic {
-                        break 'review;
-                    }
                     task.status = TaskStatus::Verifying;
                     let _ = ctx.store.upsert_task(&task);
 
@@ -549,7 +546,7 @@ async fn run_single_task(
                                     .with_task(&task.id)
                                     .with_agent(&task.key),
                                 );
-                                if cycle + 1 < max_cycles {
+                                if cycle < max_revisions {
                                     revision_feedback = Some(format!(
                                         "The reviewer did not return a clear approval; address their notes:\n{}",
                                         preview(&c_resp.content, 600)
@@ -558,20 +555,9 @@ async fn run_single_task(
                                     let _ = ctx.store.upsert_task(&task);
                                     continue 'cycles;
                                 }
-                                task.status = TaskStatus::Failed;
-                                task.error = Some("the review gave no clear verdict".to_string());
-                                task.completed_at = Some(Utc::now());
-                                let _ = ctx.store.upsert_task(&task);
-                                ctx.events.emit(
-                                    SwarmEvent::new(
-                                        &mission.id,
-                                        SwarmEventKind::TaskFailed,
-                                        format!("Task '{}' failed: the review gave no clear verdict", task.key),
-                                    )
-                                    .with_task(&task.id)
-                                    .with_agent(&task.key),
+                                return failed_review(
+                                    &ctx, task, TaskStatus::Failed, "the review gave no clear verdict".into(),
                                 );
-                                return TaskOutcome { task, spawned: Vec::new() };
                             };
 
                             task.critic_feedback = Some(verdict.feedback.clone());
@@ -597,7 +583,11 @@ async fn run_single_task(
                                 })),
                             );
 
-                            if !verdict.approved && cycle + 1 < max_cycles {
+                            if !verdict.approved {
+                                if cycle == max_revisions {
+                                    let why = format!("the tribune rejected the work: {}", verdict.feedback);
+                                    return failed_review(&ctx, task, TaskStatus::Failed, why);
+                                }
                                 let changes = if verdict.required_changes.is_empty() {
                                     String::new()
                                 } else {
@@ -625,36 +615,24 @@ async fn run_single_task(
                                 continue 'cycles;
                             }
                         }
-                        Err(e @ LegatusError::Cancelled(_)) => {
-                            let err_msg = e.to_string();
-                            task.status = TaskStatus::Cancelled;
-                            task.error = Some(err_msg.clone());
-                            task.completed_at = Some(Utc::now());
-                            let _ = ctx.store.upsert_task(&task);
-                            ctx.events.emit(
-                                SwarmEvent::new(
-                                    &mission.id,
-                                    SwarmEventKind::TaskFailed,
-                                    format!("Task '{}' stopped during review: {err_msg}", task.key),
-                                )
-                                .with_task(&task.id)
-                                .with_agent(&task.key),
-                            );
-                            return TaskOutcome { task, spawned: Vec::new() };
-                        }
                         Err(e) => {
-                            ctx.events.emit(
-                                SwarmEvent::new(
-                                    &mission.id,
-                                    SwarmEventKind::AgentLog,
-                                    format!("Critic check skipped for '{}' due to error: {e}", task.key),
-                                )
-                                .with_task(&task.id)
-                                .with_agent(&task.key),
-                            );
+                            let status = if matches!(e, LegatusError::Cancelled(_)) {
+                                TaskStatus::Cancelled
+                            } else {
+                                TaskStatus::Failed
+                            };
+                            return failed_review(&ctx, task, status, format!("review failed: {e}"));
                         }
                     }
                 }
+
+                // Only accepted work can publish notes, send messages or spawn more work.
+                ctx.blackboard.extract_and_apply_directives(&mission.id, &task.key, &resp.content);
+                let spawned = if ctx.allow_dynamic_spawning {
+                    prompts::extract_spawned_tasks(&resp.content)
+                } else {
+                    Vec::new()
+                };
 
                 task.status = TaskStatus::Completed;
                 task.completed_at = Some(Utc::now());
@@ -729,9 +707,7 @@ async fn run_single_task(
         }
     }
 
-    task.status = TaskStatus::Completed;
-    task.completed_at = Some(Utc::now());
-    TaskOutcome { task, spawned }
+    unreachable!("the final attempt always returns a result")
 }
 
 /// Turns what an agent does into events, for the live view and the record.

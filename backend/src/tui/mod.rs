@@ -21,7 +21,7 @@ pub(crate) use app::is_running;
 pub(crate) use draw::{log_entry, short_path};
 pub(crate) use model::readable_error;
 pub(crate) use motion::{age, amount, duration};
-pub(crate) use text::{fit, markdown, width};
+pub(crate) use text::{fit, markdown, width, without_directives};
 pub(crate) use theme::cohort as cohort_color;
 
 use crate::army::Army;

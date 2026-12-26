@@ -70,7 +70,7 @@ Colours follow the terminal: true colour, 256 or 16 colours, and none with `NO_C
 | `legatus order "…"` | Give an order and follow it here, without the full screen |
 | `legatus march plan.json` | Carry out a plan that is written in a file |
 | `legatus campaigns` | List campaigns, the latest first |
-| `legatus report [id]` | Print a report. `--full` prints everything that happened |
+| `legatus report [id]` | Print the latest order's report or the latest agent reply on a board. `--full` shows the campaign history |
 | `legatus open [id]` | Open the interface at a campaign |
 | `legatus recall [id]` | Stop a campaign, also one that another window is running |
 | `legatus muster` | Show which agent CLIs are ready |
@@ -91,6 +91,8 @@ An id can be shortened to its beginning, and `last` is the latest campaign.
 | `-t`, `--tribune` | Have a second agent check each piece of work |
 | `--worktrees` | Give each agent a git worktree of its own (alias `--worktree`) |
 | `--json` | Print nothing but the whole result, as JSON |
+
+With `--tribune`, a task needs approval before its notes and messages are shared or dependent tasks can start. If review fails or the last revision is rejected, the task fails. You can still inspect its draft in the JSON result.
 
 Global flags accepted before any subcommand: `-C` / `--dir <path>` (working folder), `--config <file>`, and `--db <file>`.
 
