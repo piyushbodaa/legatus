@@ -111,6 +111,10 @@ fn cell(text: &str, wide: usize, color: Color) -> Span<'static> {
     span(format!("{text}{pad}"), color)
 }
 
+pub fn short_id(id: &str) -> &str {
+    id.char_indices().nth(8).map_or(id, |(end, _)| &id[..end])
+}
+
 pub fn campaigns(campaigns: &[CampaignSummary]) {
     let pen = Pen::stdout();
     if campaigns.is_empty() {
@@ -134,7 +138,7 @@ pub fn campaigns(campaigns: &[CampaignSummary]) {
         };
         let line = Line::from(vec![
             sign,
-            cell(&c.id[..c.id.len().min(8)], 10, theme::DIM),
+            cell(short_id(&c.id), 10, theme::DIM),
             cell(&c.title, title - 2, theme::TEXT),
             Span::raw("  "),
             cell(formation_name(c.topology), 12, theme::SOFT),
@@ -187,7 +191,7 @@ pub async fn muster(engine: &OrchestratorEngine, army: &Army, config: Option<&Pa
         ]);
     }
 
-    let count = engine.store.list_campaigns(10_000)?.len();
+    let count = engine.store.campaign_count()?;
     let settings = match config.map(Path::to_path_buf).or_else(LegatusConfig::find) {
         Some(path) => short_path(&path.display().to_string(), 80),
         None => "built in. `legatus init` writes a file to change them".into(),
@@ -210,6 +214,13 @@ pub async fn muster(engine: &OrchestratorEngine, army: &Army, config: Option<&Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortened_campaign_ids_keep_whole_characters() {
+        assert_eq!(short_id("01234567-abcd"), "01234567");
+        assert_eq!(short_id("week-12🚀-followup"), "week-12🚀");
+        assert_eq!(short_id("short"), "short");
+    }
 
     #[test]
     fn files_get_text_and_terminals_get_colour() {

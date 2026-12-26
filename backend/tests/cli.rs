@@ -105,3 +105,92 @@ fn a_rejected_or_unavailable_review_cannot_approve_work() {
         assert!(result["messages"].as_array().unwrap().is_empty());
     }
 }
+
+#[test]
+fn report_only_prints_the_latest_orders_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let order = ["order", "First order", "--json", "--with", "zulu"];
+    let first = json_output(cli(&dir, &order), true);
+    let id = first["mission"]["id"].as_str().unwrap();
+    let report = cli(&dir, &["report", id]);
+    let expected = first["mission"]["final_output"].as_str().unwrap();
+    assert_eq!(
+        String::from_utf8(report.stdout).unwrap().trim_end(),
+        expected
+    );
+
+    json_output(
+        cli(
+            &dir,
+            &[
+                "order",
+                "[MOCK_FAIL_ALWAYS]",
+                "--with",
+                "zulu",
+                "--after",
+                "last",
+                "--json",
+            ],
+        ),
+        false,
+    );
+    let report = cli(&dir, &["report"]);
+    assert!(report.status.success());
+    assert!(String::from_utf8_lossy(&report.stdout).contains("has no report"));
+    let full = cli(&dir, &["report", id, "--full"]);
+    assert!(full.status.success());
+    let history = String::from_utf8(full.stdout).unwrap();
+    assert!(history.contains("Legatus Mission Synthesis"));
+    assert!(history.contains("simulated persistent failure"));
+}
+
+#[test]
+fn muster_and_recall_look_beyond_the_first_page_of_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("records.db");
+    // Keep a process using the records so opening the CLI does not recover the live order.
+    let store = legatus::store::Store::open(path.to_str().unwrap()).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        r#"
+        WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 10001)
+        INSERT INTO missions (id, title, objective, topology, status, commander_route, worker_route,
+                              max_concurrency, enable_critic, max_revisions, config_json, created_at)
+        SELECT 'order-' || i, 'Order ' || i, 'Do it', 'legion',
+               CASE WHEN i = 2 THEN 'running' ELSE 'completed' END,
+               'zulu', 'alpha', 1, 0, 0, CASE WHEN i = 3 THEN '{"metadata":{"campaign":"order-2"}}' ELSE '{}' END,
+               strftime('%Y-%m-%dT%H:%M:%S+00:00', '2020-01-01', '+' || i || ' seconds') FROM n;
+        "#,
+    )
+    .unwrap();
+    let board = json_output(
+        cli(
+            &dir,
+            &[
+                "board",
+                "create",
+                "Another campaign",
+                "--agents",
+                "ada:alpha",
+                "--json",
+            ],
+        ),
+        true,
+    );
+    let muster = cli(&dir, &["muster"]);
+    assert!(String::from_utf8_lossy(&muster.stdout).contains("10001 campaigns"));
+
+    db.execute("UPDATE board_agents SET state = 'working'", [])
+        .unwrap();
+    let ambiguous = cli(&dir, &["recall"]);
+    assert!(!ambiguous.status.success());
+    assert!(!store.is_recalled("order-2").unwrap());
+    let board_id = board["board"]["id"].as_str().unwrap();
+    assert!(cli(&dir, &["recall", board_id]).status.success());
+
+    // Order 3 already finished, but order 2 on the same campaign is still live.
+    let recall = cli(&dir, &["recall"]);
+    assert!(recall.status.success());
+    assert!(store.is_recalled("order-2").unwrap());
+    assert!(!store.is_recalled("order-3").unwrap());
+}

@@ -70,7 +70,7 @@ Colours follow the terminal: true colour, 256 or 16 colours, and none with `NO_C
 | `legatus order "…"` | Give an order and follow it here, without the full screen |
 | `legatus march plan.json` | Carry out a plan that is written in a file |
 | `legatus campaigns` | List campaigns, the latest first |
-| `legatus report [id]` | Print a report. `--full` prints everything that happened |
+| `legatus report [id]` | Print the latest order's report or the latest agent reply on a board. `--full` shows the campaign history |
 | `legatus open [id]` | Open the interface at a campaign |
 | `legatus recall [id]` | Stop a campaign, also one that another window is running |
 | `legatus muster` | Show which agent CLIs are ready |

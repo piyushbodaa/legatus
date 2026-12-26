@@ -81,31 +81,39 @@ pub async fn report(
     is_board: bool,
     full: bool,
 ) -> Result<ExitCode> {
-    let (tx, _rx) = channel();
-    let feed = Feed::start(engine.clone(), army.clone(), tx, tokio::runtime::Handle::current());
-    let campaign = feed.read(id, is_board)?;
     let pen = Pen::stdout();
-    if full {
-        for entry in 0..campaign.log.len() {
-            write_block(&campaign, &army, entry, pen, &mut std::io::stdout())?;
+    let (title, busy, result) = if full || is_board {
+        let (tx, _rx) = channel();
+        let feed = Feed::start(engine.clone(), army.clone(), tx, tokio::runtime::Handle::current());
+        let campaign = feed.read(id, is_board)?;
+        if full {
+            for entry in 0..campaign.log.len() {
+                write_block(&campaign, &army, entry, pen, &mut std::io::stdout())?;
+            }
+            return Ok(ExitCode::SUCCESS);
         }
-        return Ok(ExitCode::SUCCESS);
-    }
-    let last = campaign.log.iter().rposition(|l| match &l.entry {
-        Entry::Report { .. } => true,
-        Entry::Dispatch { ok, .. } => is_board && *ok,
-        _ => false,
-    });
-    match last.map(|i| &campaign.log[i].entry) {
-        Some(Entry::Report { text, .. } | Entry::Dispatch { text, .. }) => write_result(text, pen)?,
-        _ if campaign.is_busy() => println!("{} is still running.", campaign.title),
-        _ => println!("{} has no report. `legatus report {} --full` shows what happened.", campaign.title, short(id)),
+        let busy = campaign.is_busy();
+        let reply = campaign.log.into_iter().rev().find_map(|l| match l.entry {
+            Entry::Dispatch { text, ok: true, .. } => Some(text),
+            _ => None,
+        });
+        (campaign.title, busy, reply)
+    } else {
+        // A failed, recalled or unfinished follow-up has no report of its own.
+        // Searching the entire log would return an earlier order's answer.
+        let latest_id = engine.store.latest_campaign_mission_id(id)?;
+        let latest = engine.store.get_mission(&latest_id)?;
+        let report = latest.final_output
+            .filter(|_| latest.status == MissionStatus::Completed)
+            .map(|text| crate::tui::without_directives(&text));
+        (latest.title, !latest.status.is_terminal(), report)
+    };
+    match result {
+        Some(text) => write_result(&text, pen)?,
+        None if busy => println!("{title} is still running."),
+        None => println!("{title} has no report. `legatus report {} --full` shows what happened.", print::short_id(id)),
     }
     Ok(ExitCode::SUCCESS)
-}
-
-fn short(id: &str) -> &str {
-    &id[..id.len().min(8)]
 }
 
 /// Markdown stays Markdown for a file. In a terminal it is laid out.
@@ -240,7 +248,7 @@ impl Follower {
         if tokens > 0 {
             facts.push(format!("{} tokens", amount(tokens)));
         }
-        facts.push(format!("legatus open {}", short(&campaign.id)));
+        facts.push(format!("legatus open {}", print::short_id(&campaign.id)));
         let line = Line::from(Span::styled(facts.join(" · "), theme::fg(theme::DIM)));
         eprintln!("{}", self.pen.write(&line));
     }

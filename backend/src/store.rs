@@ -51,6 +51,27 @@ pub struct CampaignSummary {
     pub updated_at: DateTime<Utc>,
 }
 
+// Keep this expression identical in the index and its queries. Like campaign_of,
+// an absent or non-string campaign key means the mission starts its own campaign.
+const CAMPAIGN_ID: &str = "CASE
+    WHEN json_valid(config_json) AND json_type(config_json, '$.metadata.campaign') = 'text'
+    THEN json_extract(config_json, '$.metadata.campaign') ELSE id END";
+
+#[derive(Clone, Copy)]
+enum CampaignList {
+    Recent(usize),
+    Running,
+}
+
+impl CampaignList {
+    fn sql_limit(self) -> i64 {
+        match self {
+            Self::Recent(n) => i64::try_from(n).unwrap_or(i64::MAX),
+            Self::Running => -1, // SQLite's unlimited LIMIT
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
@@ -71,7 +92,7 @@ impl Store {
             Connection::open(p)?
         };
 
-        conn.execute_batch(
+        conn.execute_batch(&format!(
             r#"
             PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
@@ -277,13 +298,23 @@ impl Store {
             CREATE INDEX IF NOT EXISTS idx_board_messages_board_seq ON board_messages(board_id, seq);
             CREATE INDEX IF NOT EXISTS idx_boards_updated ON boards(updated_at);
             CREATE INDEX IF NOT EXISTS idx_missions_created ON missions(created_at);
+            CREATE INDEX IF NOT EXISTS idx_missions_campaign
+                ON missions(({CAMPAIGN_ID}), COALESCE(completed_at, started_at, created_at));
+
+            -- Startup recovery and recall only need the small set of unfinished work.
+            CREATE INDEX IF NOT EXISTS idx_missions_open ON missions(id)
+                WHERE status NOT IN ('completed', 'failed', 'cancelled');
+            CREATE INDEX IF NOT EXISTS idx_tasks_open ON tasks(mission_id)
+                WHERE status NOT IN ('completed', 'failed', 'skipped', 'cancelled');
+            CREATE INDEX IF NOT EXISTS idx_board_agents_working ON board_agents(board_id)
+                WHERE state = 'working';
 
             CREATE TABLE IF NOT EXISTS preferences (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
             "#,
-        )?;
+        ))?;
 
         // Everyone who has the database open holds a shared lock on a file next to it. If we
         // can lock it alone, nobody else is running, so work still marked as running is left
@@ -316,18 +347,26 @@ impl Store {
 
     /// Boards only, newest first, as campaign summaries.
     pub fn list_board_campaigns(&self, limit: usize) -> Result<Vec<CampaignSummary>> {
+        self.board_summaries(CampaignList::Recent(limit))
+    }
+
+    fn board_summaries(&self, list: CampaignList) -> Result<Vec<CampaignSummary>> {
         let conn = self.conn.lock();
         let mut found = Vec::new();
-        let mut boards = conn.prepare(
+        let filter = match list {
+            CampaignList::Recent(_) => "",
+            CampaignList::Running => "WHERE b.id IN (SELECT board_id FROM board_agents WHERE state = 'working')",
+        };
+        let mut boards = conn.prepare(&format!(
             r#"
             SELECT b.*,
                 (SELECT COUNT(*) FROM board_agents a WHERE a.board_id = b.id) AS agents,
                 (SELECT COUNT(*) FROM board_agents a WHERE a.board_id = b.id AND a.state = 'working') AS working,
                 (SELECT COUNT(*) FROM board_messages m WHERE m.board_id = b.id AND m.sender_kind = 'human') AS orders
-            FROM boards b ORDER BY b.updated_at DESC LIMIT ?1
+            FROM boards b {filter} ORDER BY b.updated_at DESC LIMIT ?1
             "#,
-        )?;
-        let rows = boards.query_map(params![limit as i64], |r| {
+        ))?;
+        let rows = boards.query_map(params![list.sql_limit()], |r| {
             let board = row_to_board(r)?;
             Ok(CampaignSummary {
                 latest: board.id.clone(),
@@ -352,94 +391,127 @@ impl Store {
         Ok(found)
     }
 
+    /// Count campaigns without fetching their reports, tasks or board messages.
+    pub fn campaign_count(&self) -> Result<u64> {
+        let conn = self.conn.lock();
+        Ok(conn.query_row(
+            &format!("SELECT (SELECT COUNT(*) FROM boards) + COUNT(DISTINCT {CAMPAIGN_ID}) FROM missions"),
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Everything started so far, newest first: boards, and missions grouped with the
     /// orders that followed them.
     pub fn list_campaigns(&self, limit: usize) -> Result<Vec<CampaignSummary>> {
-        let mut found = self.list_board_campaigns(limit)?;
+        self.campaign_summaries(CampaignList::Recent(limit))
+    }
+
+    /// Recall must also find work that started before the newest page of history.
+    pub fn running_campaigns(&self) -> Result<Vec<CampaignSummary>> {
+        self.campaign_summaries(CampaignList::Running)
+    }
+
+    fn campaign_summaries(&self, list: CampaignList) -> Result<Vec<CampaignSummary>> {
+        let mut found = self.board_summaries(list)?;
         let conn = self.conn.lock();
 
-        // Pick the newest `limit` campaigns by latest activity first, then load every mission
-        // belonging to those campaigns so multi-order campaigns are never split by LIMIT.
-        let mut missions = conn.prepare(
+        // Group before limiting so follow-ups never split a campaign across pages.
+        // MIN of the grouping key lets SQLite read both aggregates from the index.
+        let roots = match list {
+            CampaignList::Recent(_) => format!(
+                "SELECT MIN({CAMPAIGN_ID}) FROM missions
+                 GROUP BY {CAMPAIGN_ID}
+                 ORDER BY MAX(COALESCE(completed_at, started_at, created_at)) DESC LIMIT ?1"
+            ),
+            CampaignList::Running => format!(
+                "SELECT {CAMPAIGN_ID} FROM missions
+                 WHERE status NOT IN ('completed', 'failed', 'cancelled') LIMIT ?1"
+            ),
+        };
+        let mut missions = conn.prepare(&format!(
             r#"
-            WITH roots AS (
-                SELECT
-                    COALESCE(json_extract(config_json, '$.metadata.campaign'), id) AS root_id,
-                    MAX(COALESCE(completed_at, started_at, created_at)) AS last_at
-                FROM missions
-                GROUP BY root_id
-                ORDER BY last_at DESC
-                LIMIT ?1
-            )
-            SELECT m.*,
+            SELECT {CAMPAIGN_ID} AS root_id, m.id, m.title, m.topology, m.status, m.working_dir,
+                m.input_tokens, m.output_tokens, m.created_at,
+                COALESCE(m.completed_at, m.started_at, m.created_at) AS updated_at,
                 (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id) AS agents,
                 (SELECT COUNT(*) FROM tasks t WHERE t.mission_id = m.id AND t.status IN ('running', 'verifying')) AS working
             FROM missions m
-            WHERE COALESCE(json_extract(m.config_json, '$.metadata.campaign'), m.id) IN (SELECT root_id FROM roots)
-            ORDER BY m.created_at DESC
+            WHERE {CAMPAIGN_ID} IN ({roots})
+            ORDER BY m.created_at DESC, m.rowid DESC
             "#,
-        )?;
-        let rows = missions.query_map(params![limit as i64], |r| {
-            Ok((
-                row_to_mission(r)?,
-                r.get::<_, i64>("agents")? as usize,
-                r.get::<_, i64>("working")? as usize,
-            ))
-        })?;
+        ))?;
+        let mut rows = missions.query(params![list.sql_limit()])?;
         let mut at: HashMap<String, usize> = HashMap::new();
-        for row in rows {
-            let (mission, agents, working) = row?;
-            let root = campaign_of(&mission).to_string();
-            let tokens = mission.usage.input_tokens + mission.usage.output_tokens;
-            let updated_at = mission.completed_at.or(mission.started_at).unwrap_or(mission.created_at);
+        while let Some(row) = rows.next()? {
+            let root: String = row.get("root_id")?;
+            let agents: usize = row.get("agents")?;
+            let tokens = row.get::<_, u64>("input_tokens")? + row.get::<_, u64>("output_tokens")?;
+            let created_at = parse_dt(&row.get::<_, String>("created_at")?);
+            let updated_at = parse_dt(&row.get::<_, String>("updated_at")?);
             if let Some(&i) = at.get(&root) {
                 let campaign = &mut found[i];
                 campaign.orders += 1;
                 campaign.messages += agents as u64;
                 campaign.tokens += tokens;
-                if updated_at > campaign.updated_at {
-                    campaign.updated_at = updated_at;
-                }
+                campaign.updated_at = campaign.updated_at.max(updated_at);
                 // The first order names the campaign.
-                campaign.title = mission.title;
-                campaign.created_at = mission.created_at;
+                campaign.title = row.get("title")?;
+                campaign.created_at = created_at;
+                continue;
+            }
+            // Another terminal may have finished a follow-up while an earlier order
+            // is still running. Recall must target a live order in that campaign.
+            let status: String = row.get("status")?;
+            if matches!(list, CampaignList::Running) && MissionStatus::from_str_lossy(&status).is_terminal() {
                 continue;
             }
             at.insert(root.clone(), found.len());
             found.push(CampaignSummary {
                 id: root,
-                latest: mission.id,
+                latest: row.get("id")?,
                 is_board: false,
-                title: mission.title,
-                topology: Some(mission.topology),
-                status: mission.status.as_str().to_string(),
-                working_dir: mission.working_dir,
+                title: row.get("title")?,
+                topology: Some(row_topology(row)?),
+                status,
+                working_dir: row.get("working_dir")?,
                 agents,
-                working,
+                working: row.get("working")?,
                 orders: 1,
                 messages: agents as u64,
                 tokens,
-                created_at: mission.created_at,
+                created_at,
                 updated_at,
             });
         }
         found.sort_by_key(|c| std::cmp::Reverse(c.updated_at));
-        found.truncate(limit);
+        if let CampaignList::Recent(limit) = list {
+            found.truncate(limit);
+        }
         Ok(found)
     }
 
-    /// Every mission of a campaign, oldest first.
+    /// Every mission of a campaign, oldest first. A follow-up id on its own is
+    /// also used by the CLI to follow just the newly submitted order.
     pub fn campaign_missions(&self, campaign_id: &str) -> Result<Vec<Mission>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT * FROM missions
-            WHERE id = ?1 OR json_extract(config_json, '$.metadata.campaign') = ?1
-            ORDER BY created_at
-            "#,
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT * FROM missions WHERE id = ?1 OR {CAMPAIGN_ID} = ?1 ORDER BY created_at, rowid"
+        ))?;
         let rows = stmt.query_map(params![campaign_id], row_to_mission)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The last order by submission time, even if another order finished later.
+    pub fn latest_campaign_mission_id(&self, campaign_id: &str) -> Result<String> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            &format!("SELECT id FROM missions WHERE {CAMPAIGN_ID} = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1"),
+            params![campaign_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| LegatusError::NotFound(format!("there is no campaign {campaign_id}")))
     }
 
     /// The full id for the start of one, as people type it. `last` is the newest mission.
@@ -1591,10 +1663,13 @@ fn parse_dt(s: &str) -> DateTime<Utc> {
         .unwrap_or_else(|_| Utc::now())
 }
 
+fn row_topology(r: &rusqlite::Row<'_>) -> rusqlite::Result<Topology> {
+    let topology: String = r.get("topology")?;
+    Ok(serde_json::from_str(&format!("\"{topology}\"")).unwrap_or(Topology::Legion))
+}
+
 fn row_to_mission(r: &rusqlite::Row<'_>) -> rusqlite::Result<Mission> {
-    let topology_str: String = r.get("topology")?;
-    let topology: Topology =
-        serde_json::from_str(&format!("\"{topology_str}\"")).unwrap_or(Topology::Legion);
+    let topology = row_topology(r)?;
     let status_str: String = r.get("status")?;
     let config_str: String = r.get("config_json")?;
     let created_str: String = r.get("created_at")?;
